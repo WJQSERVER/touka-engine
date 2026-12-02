@@ -1,0 +1,13 @@
+# Build output
+build*/
+out/
+install/
+
+# Tooling
+compile_commands.json
+.cache/
+*.user
+
+# OS noise
+.DS_Store
+Thumbs.db

@@ -1,0 +1,37 @@
+set(TOUKA_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+
+add_library(touka_util STATIC
+    util/log.c
+    util/metrics.c
+    util/status.c
+    util/version.c
+    util/budget.c)
+target_include_directories(touka_util PUBLIC ${TOUKA_INCLUDE_DIR})
+target_link_libraries(touka_util PUBLIC touka_pal)
+
+if(WIN32)
+    add_library(touka_pal STATIC pal/pal_win32.c)
+else()
+    add_library(touka_pal STATIC pal/pal_posix.c)
+endif()
+target_include_directories(touka_pal PUBLIC ${TOUKA_INCLUDE_DIR})
+target_link_libraries(touka_pal PUBLIC Threads::Threads)
+
+add_library(touka_loader STATIC
+    loader/json_scan.c
+    loader/loader.c
+    loader/tokenizer.c)
+target_include_directories(touka_loader PUBLIC ${TOUKA_INCLUDE_DIR})
+target_link_libraries(touka_loader PUBLIC touka_pal touka_util)
+
+add_library(touka_backend_cpu STATIC backends/cpu/cpu_backend.c)
+target_include_directories(touka_backend_cpu PUBLIC ${TOUKA_INCLUDE_DIR})
+target_link_libraries(touka_backend_cpu PUBLIC touka_pal touka_util)
+
+add_library(touka_testutil STATIC
+    testutil/fake_model.c
+    testutil/tmpdir.c)
+target_include_directories(touka_testutil PUBLIC ${TOUKA_INCLUDE_DIR})
+
+add_executable(touka app/main.c)
+target_link_libraries(touka PRIVATE touka_loader touka_util touka_pal)

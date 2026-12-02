@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-clang23:
+    name: linux / clang-23
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 23 (apt.llvm.org) + Ninja
+        run: |
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
+          sudo apt-get install -y ninja-build
+          clang-23 --version
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_BUILD_TYPE=Release -DTOUKA_WERROR=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  windows-clang23:
+    name: windows / clang-23
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache LLVM 23
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: C:\LLVM
+          key: llvm-23.1.0-win64-msvc
+
+      - name: Install LLVM 23
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          curl.exe -L -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.0/clang+llvm-23.1.0-x86_64-pc-windows-msvc.tar.xz
+          New-Item -ItemType Directory -Force -Path C:\LLVM | Out-Null
+          tar -xJf llvm.tar.xz -C C:\LLVM --strip-components=1
+          Remove-Item llvm.tar.xz
+
+      - name: Put LLVM on PATH
+        shell: pwsh
+        run: Add-Content $env:GITHUB_PATH 'C:\LLVM\bin'
+
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
+      - name: Configure
+        shell: pwsh
+        env:
+          CC: clang
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_WERROR=ON
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel
+
+      - name: Test
+        shell: pwsh
+        run: ctest --test-dir build --output-on-failure

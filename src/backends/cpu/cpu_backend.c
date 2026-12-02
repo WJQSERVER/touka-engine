@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT
+// CPU tensor backend — first complete implementer of the frozen tensor ABI v1.
+// Doubles as the REFERENCE oracle for the A1/A2/A3 consistency ladder
+// (plan v1.1 §1). Operators land in Phase 1 W2; infrastructure is complete.
+#include "touka/backends/cpu.h"
+#include "touka/constants.h"
+#include "touka/log.h"
+#include "touka/metrics.h"
+#include "touka/pal.h"
+#include <stdarg.h>
+#include <stdckdint.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define TOUKA_CPU_BUF_MAGIC 0x544F554Bu // 'T' 'O' 'U' 'K'
+#define TOUKA_CPU_HDR_BYTES 64u
+
+struct touka_buf_s {
+    uint32_t magic;
+    uint32_t usage;
+    size_t size;
+    void *raw; // allocation base; payload starts at raw + TOUKA_CPU_HDR_BYTES
+};
+static_assert(sizeof(struct touka_buf_s) <= TOUKA_CPU_HDR_BYTES,
+              "cpu buffer header must fit in the reserved 64 bytes");
+
+static bool g_inited = false;
+static touka_cpu_mode_t g_mode = TOUKA_CPU_MODE_REFERENCE;
+static size_t g_live_bufs = 0;
+static thread_local char g_last_err[192] = "";
+
+static void set_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g_last_err, sizeof(g_last_err), fmt, ap);
+    va_end(ap);
+}
+
+// ---- lifetime -----------------------------------------------------------------------
+
+static touka_status_t cpu_init(int device_idx, uint64_t vram_budget_bytes) {
+    (void)vram_budget_bytes;
+    if (device_idx != 0) {
+        set_err("cpu backend supports exactly one device (got device_idx=%d)", device_idx);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (!g_inited) {
+        g_live_bufs = 0;
+        g_inited = true;
+    }
+    TOUKA_LOGI("cpu backend initialized (mode=%s)",
+               g_mode == TOUKA_CPU_MODE_REFERENCE ? "reference" : "native");
+    return TOUKA_OK;
+}
+
+static void cpu_shutdown(void) {
+    if (g_live_bufs != 0) {
+        TOUKA_LOGW("cpu backend shutdown with %zu live buffer(s) (leak)", g_live_bufs);
+    }
+    g_inited = false;
+}
+
+// ---- introspection -------------------------------------------------------------------
+
+static touka_status_t cpu_get_caps(touka_caps_t *out_caps) {
+    if (out_caps == nullptr) {
+        set_err("get_caps: null output");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    out_caps->backend_name = "cpu";
+    out_caps->max_streams = 1;
+    out_caps->supports_bda = false;
+    out_caps->supports_coopmat = false;
+    out_caps->supports_imma = false;
+    out_caps->arch_id = 0;
+    out_caps->arch_name = "cpu";
+    return TOUKA_OK;
+}
+
+static touka_status_t cpu_vram_query(uint64_t *out_total, uint64_t *out_free) {
+    (void)out_total;
+    (void)out_free;
+    set_err("cpu backend has no VRAM to query");
+    return TOUKA_ERR_UNSUPPORTED;
+}
+
+// ---- pinned host memory ----------------------------------------------------------------
+
+static void *cpu_pinned_alloc(size_t bytes) {
+    if (bytes == 0) {
+        set_err("pinned_alloc: zero bytes");
+        return nullptr;
+    }
+    void *p = touka_pal_aligned_alloc(TOUKA_BUF_ALIGN, bytes);
+    if (p == nullptr) {
+        set_err("pinned_alloc: out of memory (%zu bytes)", bytes);
+        return nullptr;
+    }
+    touka_metrics_add_pinned_allocs(1);
+    return p;
+}
+
+static void cpu_pinned_free(void *ptr) {
+    if (ptr == nullptr) {
+        return; // tolerated no-op
+    }
+    touka_pal_aligned_free(ptr);
+}
+
+// ---- buffers & transfers -----------------------------------------------------------------
+
+static touka_buf_t cpu_buf_alloc(size_t bytes, uint32_t usage_flags) {
+    if (!g_inited) {
+        set_err("buf_alloc: backend not initialized");
+        return nullptr;
+    }
+    if (bytes == 0) {
+        set_err("buf_alloc: zero-byte buffers are not allowed");
+        return nullptr;
+    }
+    unsigned char *raw = touka_pal_aligned_alloc(TOUKA_BUF_ALIGN, TOUKA_CPU_HDR_BYTES + bytes);
+    if (raw == nullptr) {
+        set_err("buf_alloc: out of memory (%zu bytes)", bytes);
+        return nullptr;
+    }
+    struct touka_buf_s *b = (struct touka_buf_s *)raw;
+    b->magic = TOUKA_CPU_BUF_MAGIC;
+    b->usage = usage_flags;
+    b->size = bytes;
+    b->raw = raw;
+    g_live_bufs++;
+    return (touka_buf_t)raw;
+}
+
+static void cpu_buf_free(touka_buf_t buf) {
+    struct touka_buf_s *b = (struct touka_buf_s *)buf;
+    if (b == nullptr) {
+        return; // tolerated no-op
+    }
+    if (b->magic != TOUKA_CPU_BUF_MAGIC) {
+        set_err("buf_free: not a cpu-backend buffer");
+        return;
+    }
+    b->magic = 0;
+    g_live_bufs--;
+    touka_pal_aligned_free(b->raw);
+}
+
+static touka_status_t buf_check(touka_buf_t buf, size_t off, size_t bytes) {
+    struct touka_buf_s *b = (struct touka_buf_s *)buf;
+    if (b == nullptr || b->magic != TOUKA_CPU_BUF_MAGIC) {
+        set_err("invalid buffer handle");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    size_t end = 0;
+    if (ckd_add(&end, off, bytes) || end > b->size) {
+        set_err("buffer range out of bounds (off=%zu bytes=%zu size=%zu)", off, bytes, b->size);
+        return TOUKA_ERR_RANGE;
+    }
+    return TOUKA_OK;
+}
+
+static touka_status_t cpu_h2d(touka_buf_t dst, size_t dst_off, const void *pinned_src,
+                              size_t bytes, uint32_t stream_id) {
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (pinned_src == nullptr && bytes != 0) {
+        set_err("h2d: null source with %zu bytes", bytes);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const touka_status_t st = buf_check(dst, dst_off, bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    if (bytes != 0) {
+        struct touka_buf_s *b = (struct touka_buf_s *)dst;
+        unsigned char *payload = (unsigned char *)b->raw + TOUKA_CPU_HDR_BYTES;
+        memcpy(payload + dst_off, pinned_src, bytes);
+    }
+    touka_metrics_add_h2d_bytes(bytes);
+    return TOUKA_OK;
+}
+
+static touka_status_t cpu_d2h(void *pinned_dst, touka_buf_t src, size_t src_off, size_t bytes,
+                              uint32_t stream_id) {
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (pinned_dst == nullptr && bytes != 0) {
+        set_err("d2h: null destination with %zu bytes", bytes);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const touka_status_t st = buf_check(src, src_off, bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    if (bytes != 0) {
+        struct touka_buf_s *b = (struct touka_buf_s *)src;
+        const unsigned char *payload = (const unsigned char *)b->raw + TOUKA_CPU_HDR_BYTES;
+        memcpy(pinned_dst, payload + src_off, bytes);
+    }
+    touka_metrics_add_d2h_bytes(bytes);
+    return TOUKA_OK;
+}
+
+static touka_status_t cpu_sync_stream(uint32_t stream_id) {
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    return TOUKA_OK; // CPU ops complete synchronously by construction
+}
+
+static const char *cpu_last_error(void) {
+    return g_last_err[0] != '\0' ? g_last_err : "no error";
+}
+
+// ---- operators (Phase 1 W2) ----------------------------------------------------------------
+
+#define TOUKA_CPU_NOT_IMPL(op_name)                                                                \
+    do {                                                                                           \
+        set_err("%s: not implemented yet (cpu backend, Phase 1 W2, mode=%s)", op_name,             \
+                g_mode == TOUKA_CPU_MODE_REFERENCE ? "reference" : "native");                      \
+        return TOUKA_ERR_UNSUPPORTED;                                                              \
+    } while (0)
+
+static touka_status_t cpu_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
+                                       uint32_t M, uint32_t K, uint32_t stream_id) {
+    (void)out;
+    (void)w_packed;
+    (void)x;
+    (void)M;
+    (void)K;
+    (void)stream_id;
+    TOUKA_CPU_NOT_IMPL("trellis_gemv");
+}
+
+static touka_status_t cpu_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
+                                            const touka_buf_t *expert_ptrs,
+                                            const uint32_t *active_ids, uint32_t top_k,
+                                            uint32_t layer_idx, uint32_t stream_id) {
+    (void)hidden;
+    (void)router_logits;
+    (void)expert_ptrs;
+    (void)active_ids;
+    (void)top_k;
+    (void)layer_idx;
+    (void)stream_id;
+    TOUKA_CPU_NOT_IMPL("trellis_moe_fused");
+}
+
+static touka_status_t cpu_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
+                                            uint32_t M, uint32_t N, uint32_t K,
+                                            uint32_t stream_id) {
+    (void)out;
+    (void)w_packed;
+    (void)x_q8;
+    (void)M;
+    (void)N;
+    (void)K;
+    (void)stream_id;
+    TOUKA_CPU_NOT_IMPL("prefill_gemm_idot");
+}
+
+static touka_status_t cpu_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
+                                         touka_buf_t v_cache, uint32_t seq_len,
+                                         uint32_t window_size, bool is_global,
+                                         uint32_t stream_id) {
+    (void)out;
+    (void)q;
+    (void)k_cache;
+    (void)v_cache;
+    (void)seq_len;
+    (void)window_size;
+    (void)is_global;
+    (void)stream_id;
+    TOUKA_CPU_NOT_IMPL("attn_k8v4_gqa3");
+}
+
+static touka_status_t cpu_l18_hybrid_memory(touka_buf_t residual, touka_buf_t pkm_flash,
+                                            touka_buf_t tree_flash, uint32_t token_pos,
+                                            uint32_t stream_id) {
+    (void)residual;
+    (void)pkm_flash;
+    (void)tree_flash;
+    (void)token_pos;
+    (void)stream_id;
+    TOUKA_CPU_NOT_IMPL("l18_hybrid_memory");
+}
+
+// ---- vtable ---------------------------------------------------------------------------------
+
+static const touka_tensor_ops_t g_cpu_ops = {
+    .abi_version = TOUKA_TENSOR_ABI_VERSION,
+    .struct_size = sizeof(touka_tensor_ops_t),
+    .name = "cpu",
+    .init = cpu_init,
+    .shutdown = cpu_shutdown,
+    .get_caps = cpu_get_caps,
+    .vram_query = cpu_vram_query,
+    .pinned_alloc = cpu_pinned_alloc,
+    .pinned_free = cpu_pinned_free,
+    .buf_alloc = cpu_buf_alloc,
+    .buf_free = cpu_buf_free,
+    .h2d_async = cpu_h2d,
+    .d2h_async = cpu_d2h,
+    .sync_stream = cpu_sync_stream,
+    .last_error = cpu_last_error,
+    .trellis_gemv = cpu_trellis_gemv,
+    .trellis_moe_fused = cpu_trellis_moe_fused,
+    .prefill_gemm_idot = cpu_prefill_gemm_idot,
+    .attn_k8v4_gqa3 = cpu_attn_k8v4_gqa3,
+    .l18_hybrid_memory = cpu_l18_hybrid_memory,
+};
+
+const touka_tensor_ops_t *touka_cpu_backend(void) {
+    return &g_cpu_ops;
+}
+
+touka_status_t touka_cpu_backend_set_mode(touka_cpu_mode_t mode) {
+    if (mode != TOUKA_CPU_MODE_REFERENCE && mode != TOUKA_CPU_MODE_NATIVE) {
+        set_err("invalid cpu backend mode %d", (int)mode);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    g_mode = mode;
+    return TOUKA_OK;
+}

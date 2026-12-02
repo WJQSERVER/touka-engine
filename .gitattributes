@@ -1,0 +1,10 @@
+* text=auto
+*.c text
+*.h text
+*.md text
+*.yml text
+*.yaml text
+*.json text
+*.comp text
+*.spv binary
+*.png binary
