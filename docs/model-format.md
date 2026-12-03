@@ -52,12 +52,31 @@
 - 加载策略契约（已冻结）：冷专家池为固定大小 Host Arena，水位线见 charter §5.1；
   页释放必须走 `touka_pal_map_dontneed`（Linux MADV_DONTNEED 语义）。
 
-## 5. Trellis 位流（DRAFT-TBD）
+## 5. Trellis 位流与量化执行策略
 
-- 码本条目数：`4096`（`TOUKA_TRELLIS_CODEBOOK`）。
+### 5.1 选型（本项目已定，2026-12）
+
+**4-bit 权重（Trellis/查码表）+ int8 激活；decode 走 DP4A GEMV，prefill 走 IMMA/HMMA GEMM。**
+
+| 阶段 | 执行路径 | 依据 |
+|---|---|---|
+| Decode（M≈1，内存受限） | LUT dequant → int8 → DP4A GEMV（`__dp4a` + shuffle 归约，8 rows/block） | T4 带宽 ~320 GB/s；4-bit 相对 fp16 省 75% 显存流量。sm_75 无 4-bit WMMA，量化权重必须 LUT 解包后在寄存器内点积；与 llama.cpp Q4_K/Q8_0 decode 路径一致 |
+| Prefill（大 M，算力受限） | int8 → IMMA GEMM（`mma.m8n8k16`，wmma s8 fragment，16×16×16）；fp16 → HMMA GEMM 兜底 | sm_75 张量核算力过剩；int8 IMMA 三组合成用例对拍 CPU int oracle 全 0 误差；fp16 HMMA 实测 117.7 GFLOP/s（~2.4× fp32 基线） |
+| KV cache | K8V4：K int8 + V 4-bit，per-head scale；16-row paired head-major | 与 128K 上下文的 anti-swap 预算对齐；CUDA 侧用 IMMA/DP4A，VK 侧用 subgroup dot |
+| MoE 冷专家 | 4-bit 权重按 §4 分页驻留 Host Arena，expert-sorted dispatch | 保持 swap delta = 0 的预算约束 |
+
+执行路径可以在不变更 ABI 的前提下演进（插件 vtable 冻结的是算子签名，不是内核实现）；
+上表是**算子/数据通路层面的决定**，不是最终 bitstream 布局。
+
+### 5.2 位流布局（DRAFT-TBD，待官方仓库对拍）
+
+- 码本条目数：`4096`（`TOUKA_TRELLIS_CODEBOOK`）；码本驻留 shared memory，dequant 时按
+  nibble 查表展开到 int8，再做 DP4A 点积。
 - 位流排布按 Subgroup 重排以支持 128-bit uvec4 合并读取（charter §6）—— 具体排布参数
-  待真实权重对拍后写入本节。
+  （每层 group size、scale/zero-point 位置、nibble 顺序、尾部 padding）待真实权重对拍后写入本节。
 - K8V4 KV 布局沿用 Inkwell 16-row paired head-major（charter §6）。
+- 在布局定稿前：CPU REFERENCE oracle 为唯一正确性基准；任何新内核必须 bit-exact 对拍
+  `trellis_gemv` / `prefill_gemm_idot` / `attn_k8v4_gqa3` / `trellis_moe_fused`。
 
 ## 6. 校验与安全
 
