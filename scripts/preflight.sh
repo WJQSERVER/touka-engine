@@ -8,6 +8,10 @@
 # sm_75 gate, in seconds. Catching it here costs nothing; catching it on T4 costs
 # a Colab session and several minutes of quota.
 #
+# IMPORTANT: this script must never download model weights or repo files. Real
+# model data (the Inkling2-Mini HF repo) is fetched only inside a Colab VM, via
+# colab/refmt_probe.py. Local runs are compile/self-test only.
+#
 # Usage: scripts/preflight.sh
 set -uo pipefail
 
