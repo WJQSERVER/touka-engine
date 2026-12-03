@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # path (including CUDA plugin-only) so ABI/vtable mistakes are caught by the
 # clang-23 CI before the T4 run.
 if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
-    foreach(pair IN ITEMS "touka_imma_test:imma_test.c" "touka_gemv_i8_bench:gemv_i8_bench.c" "touka_qkv_bench:qkv_bench.c" "touka_attn_paged_bench:attn_paged_bench.c" "touka_gemm_bench:gemm_bench.c")
+    foreach(pair IN ITEMS "touka_imma_test:imma_test.c" "touka_gemv_i8_bench:gemv_i8_bench.c" "touka_qkv_bench:qkv_bench.c" "touka_attn_paged_bench:attn_paged_bench.c" "touka_gemm_bench:gemm_bench.c" "touka_pack_test:pack_test.c")
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 tool)
         list(GET parts 1 src)
@@ -76,6 +76,9 @@ if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
     endif()
     if(TARGET touka_gemm_bench)
         target_link_libraries(touka_gemm_bench PRIVATE m)
+    endif()
+    if(TARGET touka_pack_test)
+        target_link_libraries(touka_pack_test PRIVATE m)
     endif()
 endif()
 

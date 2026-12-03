@@ -104,6 +104,55 @@ __global__ void k_trellis_gemv_fp32(float *out, const float *w, const float *x, 
     out[i] = acc;
 }
 
+// ---- packed weight header (T1-3) ------------------------------------------------
+// Weights travelling as int8 need to say so without touching the frozen ABI v1
+// signatures. A 64-byte self-describing header at the head of w_packed carries
+// the magic; absence of the magic means "legacy fp32 payload" and the fp16 path
+// is used unchanged. Everything the dequant epilogue needs is in the header:
+// payload offset, per-row scales, and the logical geometry.
+#define TOUKA_PACK_MAGIC 0x51385154u // "TQ8Q"
+#define TOUKA_PACK_VERSION 1u
+#define TOUKA_PACK_HDR_BYTES 64u
+#define TOUKA_PACK_DTYPE_INT8 1u
+
+struct touka_pack_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t dtype;      // TOUKA_PACK_DTYPE_INT8
+    uint32_t M;          // rows (outputs)
+    uint32_t K;          // reduction dim
+    uint32_t data_off;   // byte offset of the int8 payload (M*K bytes)
+    uint32_t scale_off;  // byte offset of the per-row fp32 scales (M floats)
+    uint32_t flags;      // reserved, must be 0
+    uint32_t reserved[8];
+};
+static_assert(sizeof(touka_pack_hdr) == TOUKA_PACK_HDR_BYTES, "packed header must stay 64B");
+
+bool pack_hdr_read(const void *base, size_t bytes, touka_pack_hdr *out) {
+    if (base == nullptr || bytes < TOUKA_PACK_HDR_BYTES) {
+        return false;
+    }
+    const auto *h = reinterpret_cast<const touka_pack_hdr *>(base);
+    if (h->magic != TOUKA_PACK_MAGIC || h->version != TOUKA_PACK_VERSION ||
+        h->dtype != TOUKA_PACK_DTYPE_INT8) {
+        return false;
+    }
+    if (h->M == 0 || h->K == 0 || h->flags != 0) {
+        return false;
+    }
+    size_t need = 0;
+    if (touka_mul_ovf(static_cast<size_t>(h->M), h->K, &need) ||
+        h->data_off + need > bytes) {
+        return false;
+    }
+    size_t scale_bytes = 0;
+    if (touka_mul_ovf(static_cast<size_t>(h->M), sizeof(float), &scale_bytes) ||
+        h->scale_off + scale_bytes > bytes) {
+        return false;
+    }
+    return true;
+}
+
 // ---- fp16 HMMA GEMM (sm_75+): out[n*M+m] = sum_k x[n][k] * W[m][k] -----------------
 // Weights/activations are fp32 in memory (oracle contract); conversion to
 // fp16 happens in shared memory, accumulation in fp32 via m16n16k16 WMMA.
@@ -187,7 +236,8 @@ constexpr int IMMA_BN = 64;
 constexpr int IMMA16_BK = 32;
 
 __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
-                                   unsigned M, unsigned N, unsigned K) {
+                                   unsigned M, unsigned N, unsigned K,
+                                   const float *scale_a) {
     __shared__ alignas(32) signed char sA[32][IMMA_BM + 16]; // ldm = 80 (mult of 16)
     __shared__ alignas(32) signed char sB[32][IMMA_BN + 16];
     __shared__ alignas(32) int32_t sC[IMMA_BM][IMMA_BN + 8];
@@ -244,7 +294,12 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
         const unsigned gm = block_m + r;
         const unsigned gn = block_n + c;
         if (gm < M && gn < N) {
-            out[(size_t)gn * M + gm] = (float)sC[r][c];
+            // scale_a[m] dequantizes row m; scale_b[n] would dequantize the
+            // activation row, but the caller folds that into the activation
+            // scale on the host side (single scalar per token), so only the
+            // weight scale lives here.
+            const float s = (scale_a != nullptr) ? scale_a[gm] : 1.0f;
+            out[(size_t)gn * M + gm] = (float)sC[r][c] * s;
         }
     }
 }
@@ -333,6 +388,77 @@ __global__ void k_qkv_fused(const float *wq, const float *wk, const float *wv,
         acc += row[j] * hidden[j];
     }
     *out = acc;
+}
+
+// out[m] *= wscale[m] * xscale[0] for the decode GEMV dequant epilogue.
+__global__ void k_apply_rowscale(float *out, const float *wscale, const float *xscale,
+                                 unsigned M) {
+    const unsigned m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m < M) {
+        out[m] *= wscale[m] * xscale[0];
+    }
+}
+
+// Fold the per-token activation scale into out[n*M + m] (one block per row n).
+__global__ void k_scale_cols_fp32(float *out, const float *scales, unsigned M, unsigned N) {
+    const unsigned n = blockIdx.x;
+    if (n >= N) {
+        return;
+    }
+    const float s = scales[n];
+    float *row = out + static_cast<size_t>(n) * M;
+    for (unsigned m = threadIdx.x; m < M; m += blockDim.x) {
+        row[m] *= s;
+    }
+}
+
+// Per-token (per-row of x) int8 quantization: one scale per row, symmetric.
+// Rows are independent, so this maps to one block per row with a warp reduction.
+__global__ void k_quant_rows_int8(const float *x, signed char *q, float *scales,
+                                  unsigned rows, unsigned K) {
+    const unsigned row = blockIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps = blockDim.x >> 5;
+    const float *xr = x + static_cast<size_t>(row) * K;
+    float amax = 0.0f;
+    for (unsigned k = lane; k < K; k += 32u) {
+        const float v = fabsf(xr[k]);
+        if (v > amax) {
+            amax = v;
+        }
+    }
+    // warp-reduce the per-lane maxima, then combine warps through shared memory
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, amax, (int)off, 32);
+        if (other > amax) {
+            amax = other;
+        }
+    }
+    extern __shared__ float warp_max[];
+    if (lane == 0u) {
+        warp_max[threadIdx.x >> 5] = amax;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float m = 0.0f;
+        for (unsigned w = 0; w < warps; ++w) {
+            if (warp_max[w] > m) {
+                m = warp_max[w];
+            }
+        }
+        const float scale = (m > 0.0f) ? (m / 127.0f) : 0.0f;
+        scales[row] = scale;
+        warp_max[0] = scale; // publish for the quantize pass below
+    }
+    __syncthreads();
+    const float inv_scale = (warp_max[0] > 0.0f) ? (1.0f / warp_max[0]) : 0.0f;
+    signed char *qr = q + static_cast<size_t>(row) * K;
+    for (unsigned k = lane; k < K; k += 32u) {
+        float v = xr[k] * inv_scale;
+        v = fminf(127.0f, fmaxf(-127.0f, rintf(v)));
+        qr[k] = (signed char)v;
+    }
 }
 
 // ---- fp32 attention fallback (GQA-3): one thread per query head, shared-memory
@@ -804,6 +930,18 @@ touka_status_t moe_ensure_scratch(size_t H, size_t I, size_t top_k) {
     return TOUKA_OK;
 }
 
+// Persistent int8 staging for the prefill path (grown as needed). int8 weights
+// and per-token activation scales are derived on device, so the packed payload
+// never has to round-trip through the host.
+signed char *g_prefill_w8 = nullptr;
+size_t g_prefill_w8_cap = 0;
+signed char *g_prefill_x8 = nullptr;
+size_t g_prefill_x8_cap = 0;
+float *g_prefill_wscale = nullptr;
+size_t g_prefill_wscale_cap = 0;
+float *g_prefill_xscale = nullptr;
+size_t g_prefill_xscale_cap = 0;
+
 // Per-stream scratch for split-K attention (grown as needed). One slot per
 // stream so concurrent streams never clobber each other's partial states.
 float *g_attn_scratch[TOUKA_CUDA_MAX_STREAMS] = {};
@@ -814,19 +952,29 @@ size_t g_attn_scratch_cap[TOUKA_CUDA_MAX_STREAMS] = {};
 // (the slide case used to run 2 blocks on a 40-SM part). Aim to fill every SM,
 // but never cut a chunk below ATTN_MIN_SPLIT_TOKENS so per-split work stays
 // worth a block.
-static constexpr unsigned ATTN_MIN_SPLIT_TOKENS = 32u;
+static constexpr unsigned ATTN_MIN_SPLIT_TOKENS = 128u;
 static constexpr unsigned ATTN_MAX_SPLITS = 512u;
 
+// Split count for split-K attention.
+//
+// The grid is (1, splits): one block per split, 8 warps each. Two regimes:
+//   * short span  -> fill the SMs (the slide case used to run 2 blocks on 40).
+//   * long span   -> stay at ~1 block per SM; more splits only shrink each
+//     chunk (less coalesced streaming) and add partial-state traffic, which
+//     cost 30% on the 128K paged path when the split count was doubled.
+// A split never gets fewer than ATTN_MIN_SPLIT_TOKENS tokens.
 unsigned attn_split_count(unsigned span) {
     if (span == 0u) {
         return 1u;
     }
     const unsigned sm = g_sm_count != 0u ? g_sm_count : 40u;
-    const unsigned by_min_chunk = (span + ATTN_MIN_SPLIT_TOKENS - 1u) / ATTN_MIN_SPLIT_TOKENS;
-    const unsigned coarse = (span + 511u) / 512u; // 512 tokens per split baseline
-    unsigned splits = coarse > sm ? coarse : sm;
-    if (splits > by_min_chunk) {
-        splits = by_min_chunk;
+    const unsigned max_by_min_chunk = (span + ATTN_MIN_SPLIT_TOKENS - 1u) /
+                                      ATTN_MIN_SPLIT_TOKENS;
+    // Target: one block per SM, and never fewer splits than SMs when the span
+    // allows a reasonable chunk.
+    unsigned splits = sm;
+    if (splits > max_by_min_chunk) {
+        splits = max_by_min_chunk;
     }
     if (splits > ATTN_MAX_SPLITS) {
         splits = ATTN_MAX_SPLITS;
@@ -1101,6 +1249,80 @@ touka_status_t cuda_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_bu
     if (st != TOUKA_OK) {
         return st;
     }
+    // ---- packed int8 weights: DP4A decode GEMV (T1-2). The decode path is
+    // memory bound, so the moved bytes decide the speed: int8 weights are 4x
+    // smaller than fp32 and __dp4a does the dot natively. K must be a multiple
+    // of 16 for the int4-word loop; anything else falls back to fp32.
+    const void *wp = buf_payload(w_packed);
+    const size_t wp_bytes = static_cast<size_t>(M) * K * sizeof(float);
+    touka_pack_hdr ph{};
+    if (pack_hdr_read(wp, wp_bytes, &ph) && ph.M == M && ph.K == K && (K & 15u) == 0u) {
+        const size_t w8_bytes = static_cast<size_t>(M) * K;
+        if (g_prefill_w8_cap < w8_bytes) {
+            (void)cudaFree(g_prefill_w8);
+            g_prefill_w8 = nullptr;
+            g_prefill_w8_cap = 0;
+            const cudaError_t me = cudaMalloc(&g_prefill_w8, w8_bytes);
+            if (me != cudaSuccess) {
+                return cuda_err("gemv w8 cudaMalloc", me);
+            }
+            g_prefill_w8_cap = w8_bytes;
+        }
+        if (g_prefill_wscale_cap < M) {
+            (void)cudaFree(g_prefill_wscale);
+            g_prefill_wscale = nullptr;
+            g_prefill_wscale_cap = 0;
+            const cudaError_t me =
+                cudaMalloc(&g_prefill_wscale, static_cast<size_t>(M) * sizeof(float));
+            if (me != cudaSuccess) {
+                return cuda_err("gemv wscale cudaMalloc", me);
+            }
+            g_prefill_wscale_cap = M;
+        }
+        if (g_prefill_x8_cap < K) {
+            (void)cudaFree(g_prefill_x8);
+            g_prefill_x8 = nullptr;
+            g_prefill_x8_cap = 0;
+            const cudaError_t me = cudaMalloc(&g_prefill_x8, K);
+            if (me != cudaSuccess) {
+                return cuda_err("gemv x8 cudaMalloc", me);
+            }
+            g_prefill_x8_cap = K;
+        }
+        if (g_prefill_xscale_cap < 1u) {
+            (void)cudaFree(g_prefill_xscale);
+            g_prefill_xscale = nullptr;
+            g_prefill_xscale_cap = 0;
+            const cudaError_t me = cudaMalloc(&g_prefill_xscale, sizeof(float));
+            if (me != cudaSuccess) {
+                return cuda_err("gemv xscale cudaMalloc", me);
+            }
+            g_prefill_xscale_cap = 1u;
+        }
+        const auto *wbase = static_cast<const unsigned char *>(wp);
+        cudaError_t me = cudaMemcpyAsync(g_prefill_w8, wbase + ph.data_off, w8_bytes,
+                                         cudaMemcpyDeviceToDevice, g_streams[stream_id]);
+        if (me == cudaSuccess) {
+            me = cudaMemcpyAsync(g_prefill_wscale, wbase + ph.scale_off,
+                                 static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 g_streams[stream_id]);
+        }
+        if (me != cudaSuccess) {
+            return cuda_err("gemv packed copy", me);
+        }
+        const unsigned warps = 1u;
+        k_quant_rows_int8<<<1, warps * 32u, warps * sizeof(float), g_streams[stream_id]>>>(
+            reinterpret_cast<const float *>(buf_payload(x)), g_prefill_x8, g_prefill_xscale, 1u,
+            K);
+        k_gemv_int8_dp4a<<<dim3((M + 7u) / 8u), dim3(32, 8), 0, g_streams[stream_id]>>>(
+            g_prefill_w8, g_prefill_x8, reinterpret_cast<float *>(buf_payload(out)), M, K);
+        // out[m] *= wscale[m] * xscale[0]
+        k_apply_rowscale<<<dim3((M + 255u) / 256u), 256, 0, g_streams[stream_id]>>>(
+            reinterpret_cast<float *>(buf_payload(out)), g_prefill_wscale, g_prefill_xscale, M);
+        const cudaError_t ierr = cudaGetLastError();
+        return ierr == cudaSuccess ? TOUKA_OK : cuda_err("trellis_gemv int8 path", ierr);
+    }
+
     const unsigned threads = 256u;
     const unsigned blocks = (M + threads - 1u) / threads;
     k_trellis_gemv_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
@@ -1233,6 +1455,85 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
     if (st != TOUKA_OK) {
         return st;
     }
+    // ---- packed int8 weights: IMMA on tensor cores, exactly as the ABI name
+    // (prefill_gemm_idot / x_q8) always promised. The header decides; legacy
+    // fp32 buffers fall through to the fp16 HMMA path unchanged.
+    const void *wp = buf_payload(w_packed);
+    const size_t wp_bytes = static_cast<size_t>(M) * K * sizeof(float);
+    touka_pack_hdr ph{};
+    if (pack_hdr_read(wp, wp_bytes, &ph) && ph.M == M && ph.K == K) {
+        const unsigned bm = (M + IMMA_BM - 1u) / IMMA_BM;
+        const unsigned bn = (N + IMMA_BN - 1u) / IMMA_BN;
+        const size_t w8_bytes = static_cast<size_t>(M) * K;
+        const size_t x8_bytes = static_cast<size_t>(N) * K;
+        if (g_prefill_w8_cap < w8_bytes) {
+            (void)cudaFree(g_prefill_w8);
+            g_prefill_w8 = nullptr;
+            g_prefill_w8_cap = 0;
+            const cudaError_t me = cudaMalloc(&g_prefill_w8, w8_bytes);
+            if (me != cudaSuccess) {
+                return cuda_err("prefill w8 cudaMalloc", me);
+            }
+            g_prefill_w8_cap = w8_bytes;
+        }
+        if (g_prefill_x8_cap < x8_bytes) {
+            (void)cudaFree(g_prefill_x8);
+            g_prefill_x8 = nullptr;
+            g_prefill_x8_cap = 0;
+            const cudaError_t me = cudaMalloc(&g_prefill_x8, x8_bytes);
+            if (me != cudaSuccess) {
+                return cuda_err("prefill x8 cudaMalloc", me);
+            }
+            g_prefill_x8_cap = x8_bytes;
+        }
+        if (g_prefill_wscale_cap < M) {
+            (void)cudaFree(g_prefill_wscale);
+            g_prefill_wscale = nullptr;
+            g_prefill_wscale_cap = 0;
+            const cudaError_t me =
+                cudaMalloc(&g_prefill_wscale, static_cast<size_t>(M) * sizeof(float));
+            if (me != cudaSuccess) {
+                return cuda_err("prefill wscale cudaMalloc", me);
+            }
+            g_prefill_wscale_cap = M;
+        }
+        if (g_prefill_xscale_cap < N) {
+            (void)cudaFree(g_prefill_xscale);
+            g_prefill_xscale = nullptr;
+            g_prefill_xscale_cap = 0;
+            const cudaError_t me =
+                cudaMalloc(&g_prefill_xscale, static_cast<size_t>(N) * sizeof(float));
+            if (me != cudaSuccess) {
+                return cuda_err("prefill xscale cudaMalloc", me);
+            }
+            g_prefill_xscale_cap = N;
+        }
+        // weight payload + per-row scales travel inside the packed buffer
+        const auto *wbase = static_cast<const unsigned char *>(wp);
+        cudaError_t me = cudaMemcpyAsync(g_prefill_w8, wbase + ph.data_off, w8_bytes,
+                                         cudaMemcpyDeviceToDevice, g_streams[stream_id]);
+        if (me == cudaSuccess) {
+            me = cudaMemcpyAsync(g_prefill_wscale, wbase + ph.scale_off,
+                                 static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 g_streams[stream_id]);
+        }
+        if (me != cudaSuccess) {
+            return cuda_err("prefill packed copy", me);
+        }
+        // activations: fp32 -> int8 with one scale per token (online)
+        const unsigned warps = 8u;
+        k_quant_rows_int8<<<N, warps * 32u, warps * sizeof(float), g_streams[stream_id]>>>(
+            reinterpret_cast<const float *>(buf_payload(x_q8)), g_prefill_x8, g_prefill_xscale,
+            N, K);
+        k_gemm_imma_int8<<<dim3(bm, bn), 256, 0, g_streams[stream_id]>>>(
+            g_prefill_w8, g_prefill_x8, reinterpret_cast<float *>(buf_payload(out)), M, N, K,
+            g_prefill_wscale);
+        k_scale_cols_fp32<<<N, 256, 0, g_streams[stream_id]>>>(
+            reinterpret_cast<float *>(buf_payload(out)), g_prefill_xscale, M, N);
+        const cudaError_t ierr = cudaGetLastError();
+        return ierr == cudaSuccess ? TOUKA_OK : cuda_err("prefill int8 path", ierr);
+    }
+
     const dim3 grid((M + GEMM_BM - 1u) / GEMM_BM, (N + GEMM_BN - 1u) / GEMM_BN);
     k_prefill_gemm_fp16<<<grid, 256u, 0, g_streams[stream_id]>>>(
         reinterpret_cast<float *>(buf_payload(out)),
@@ -1418,7 +1719,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
         // sm_75 native IMMA: mma.sync.m8n8k16.s8 with int32 accumulation, so the
         // result is exact for any int8 range (the removed fp16-convert path
         // accumulated ints in fp32 and lost exactness once K*127^2 > 2^24).
-        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K);
+        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K, nullptr);
         e = cudaDeviceSynchronize();
     }
     if (e != cudaSuccess) {
