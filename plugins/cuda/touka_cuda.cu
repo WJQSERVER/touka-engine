@@ -198,7 +198,7 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
     const int wm = warp_m * 16;
     const int wn = warp_n * 32;
 
-    wmma::fragment<wmma::accumulator, 16, 16, 32, int32_t> acc[2];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int32_t> acc[2];
     wmma::fill_fragment(acc[0], 0);
     wmma::fill_fragment(acc[1], 0);
 
@@ -219,13 +219,15 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
         }
         __syncthreads();
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 32, signed char, wmma::col_major> fa;
-        wmma::fragment<wmma::matrix_b, 16, 16, 32, signed char, wmma::row_major> fb;
+        for (unsigned k16 = 0; k16 < IMMA_BK; k16 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::col_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
+            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 8);
 #pragma unroll
-        for (int jj = 0; jj < 2; jj++) {
-            wmma::load_matrix_sync(fa, &sA[0][wm], IMMA_BM + 8);
-            wmma::load_matrix_sync(fb, &sB[0][wn + jj * 16], IMMA_BN + 8);
-            wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
+            for (int jj = 0; jj < 2; jj++) {
+                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 8);
+                wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
+            }
         }
         __syncthreads();
     }
