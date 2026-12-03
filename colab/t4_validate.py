@@ -38,7 +38,11 @@ REPO_DIR = "touka-engine"
 
 def sh(cmd: str, check: bool = True) -> subprocess.CompletedProcess:
     print(f"\n$ {cmd}", flush=True)
-    proc = subprocess.run(cmd, shell=True)
+    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if proc.stdout:
+        print(proc.stdout.rstrip(), flush=True)
+    if proc.stderr:
+        print(proc.stderr.rstrip(), file=sys.stderr, flush=True)
     if check and proc.returncode != 0:
         print(f"FAILED (exit {proc.returncode}): {cmd}", file=sys.stderr)
         sys.exit(proc.returncode)
