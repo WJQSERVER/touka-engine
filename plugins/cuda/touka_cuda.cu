@@ -186,9 +186,9 @@ constexpr int IMMA_BK = 32;
 
 __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
                                  unsigned M, unsigned N, unsigned K) {
-    __shared__ signed char sA[IMMA_BK][IMMA_BM + 8];
-    __shared__ signed char sB[IMMA_BK][IMMA_BN + 8];
-    __shared__ int32_t sC[IMMA_BM][IMMA_BN + 8];
+    __shared__ signed char sA[IMMA_BK][IMMA_BM + 16];
+    __shared__ signed char sB[IMMA_BK][IMMA_BN + 16];
+    __shared__ int32_t sC[IMMA_BM][IMMA_BN + 16];
 
     const unsigned block_m = blockIdx.x * IMMA_BM;
     const unsigned block_n = blockIdx.y * IMMA_BN;
@@ -222,10 +222,10 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
         for (unsigned k16 = 0; k16 < IMMA_BK; k16 += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::col_major> fa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
-            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 8);
+            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 16);
 #pragma unroll
             for (int jj = 0; jj < 2; jj++) {
-                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 8);
+                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 16);
                 wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
             }
         }
@@ -258,7 +258,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
     const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
     k_gemm_imma_int8<<<grid, 256>>>(A, B, C, M, N, K);
     const cudaError_t e = cudaDeviceSynchronize();
-    return e == cudaSuccess ? 0 : -2;
+    return (int)e; // raw cudaError_t for diagnostics (0 == cudaSuccess)
 }
 
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
