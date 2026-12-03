@@ -161,7 +161,7 @@ static void ladder_gemv(const touka_tensor_ops_t *cuda_ops, const touka_tensor_o
         cuda_ops->sync_stream(0);
     }
     const double us = (now_seconds() - t0) * 1e6 / rounds;
-    ladder_verdict("gemv", max_abs, ref_scale, us, (2.0 * M * K * rounds) / (us * 1e-6) / 1e9);
+    ladder_verdict("gemv", max_abs, ref_scale, us, (2.0 * M * K) / (us * 1e-6) / 1e9);
 
     cuda_ops->buf_free(bw);
     cuda_ops->buf_free(bx);
@@ -222,7 +222,7 @@ static void ladder_gemm(const touka_tensor_ops_t *cuda_ops, const touka_tensor_o
         cuda_ops->sync_stream(0);
     }
     const double us = (now_seconds() - t0) * 1e6 / rounds;
-    ladder_verdict("gemm", max_abs, ref_scale, us, (2.0 * N * M * K * rounds) / (us * 1e-6) / 1e9);
+    ladder_verdict("gemm", max_abs, ref_scale, us, (2.0 * N * M * K) / (us * 1e-6) / 1e9);
 
     cuda_ops->buf_free(bw);
     cuda_ops->buf_free(bx);

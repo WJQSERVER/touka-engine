@@ -201,18 +201,15 @@ __global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigne
 }
 
 __global__ void k_moe_expert_fp32(float *out, const float *hidden, const float *e,
-                                  const float *wts, const unsigned *ids, unsigned H, unsigned I) {
+                                  const float *wts, unsigned k_idx, unsigned H, unsigned I) {
     extern __shared__ float act[];
     if (threadIdx.x != 0) {
         return;
     }
-    const unsigned k = blockIdx.x;
     const float *wg = e;
     const float *wu = e + static_cast<size_t>(H) * I;
     const float *wd = e + 2u * static_cast<size_t>(H) * I;
-    const float w = wts[k];
-    const unsigned active = ids[k];
-    (void)active; // expert payload is already selected by the host (e == experts[ids[k]])
+    const float w = wts[k_idx];
     for (unsigned i = 0; i < I; ++i) {
         float g = 0.0f;
         float u = 0.0f;
@@ -594,7 +591,7 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
     for (uint32_t k = 0; k < top_k; k++) {
         k_moe_expert_fp32<<<1, 1, I * sizeof(float), g_streams[stream_id]>>>(
             g_moe_scratch, reinterpret_cast<const float *>(buf_payload(hidden)),
-            reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])), g_wts_dev, g_ids_dev,
+            reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])), g_wts_dev, k,
             hidden_size, intermediate_size);
     }
     e = cudaMemcpyAsync(buf_payload(hidden), g_moe_scratch, H * sizeof(float),
