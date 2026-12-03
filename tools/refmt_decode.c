@@ -134,14 +134,26 @@ static void st_load(st_file_t *f, const char *path) {
 }
 
 // Returns pointer to the tensor's data and its byte length, or NULL.
-static const unsigned char *st_tensor(const st_file_t *f, const char *name, size_t *len) {
+// Also reports whether the payload is U32 (index stream) or U8 (byte stream),
+// which decides the bit-packing layout: rtr*/ht* ship U32 k-bit indices while
+// lm* ship U8 direct values.
+typedef struct {
+    const unsigned char *data;
+    size_t bytes;
+    int is_u32;
+} st_tensor_t;
+
+static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
+    out->data = nullptr;
+    out->bytes = 0;
+    out->is_u32 = 0;
     if (f->bytes < 8) {
-        return nullptr;
+        return 0;
     }
     uint64_t hlen = 0;
     memcpy(&hlen, f->base, 8); // little-endian u64
     if (hlen == 0 || hlen + 8 > f->bytes) {
-        return nullptr;
+        return 0;
     }
     // The header is JSON; find "name": {...,"data_offsets":[a,b]}
     const char *hdr = (const char *)f->base + 8;
@@ -150,31 +162,120 @@ static const unsigned char *st_tensor(const st_file_t *f, const char *name, size
     snprintf(pat, sizeof(pat), "\"%s\"", name);
     const char *p = strstr(hdr, pat);
     if (p == nullptr || p > hdr + hlen) {
-        return nullptr;
+        // Diagnostic: some safetensors writers escape nothing but the tensor
+        // name may carry a prefix. Fall back to matching the bare name.
+        char bare[160];
+        snprintf(bare, sizeof(bare), "\"%s\"", name);
+        const char *b = strstr(hdr, bare);
+        if (b != nullptr && b <= hdr + hlen) {
+            p = b;
+        } else {
+            return 0;
+        }
     }
     const char *doff = strstr(p, "\"data_offsets\"");
     if (doff == nullptr) {
-        return nullptr;
+        return 0;
     }
     const char *lb = strchr(doff, '[');
     if (lb == nullptr) {
-        return nullptr;
+        return 0;
     }
     const uint64_t a = strtoull(lb + 1, nullptr, 10);
     const char *comma = strchr(lb, ',');
     if (comma == nullptr) {
-        return nullptr;
+        return 0;
     }
     const uint64_t b = strtoull(comma + 1, nullptr, 10);
     const uint64_t base = 8u + hlen;
     if (base + b > f->bytes || a > b) {
-        return nullptr;
+        return 0;
     }
-    *len = (size_t)(b - a);
-    return f->base + base + a;
+    out->data = f->base + base + a;
+    out->bytes = (size_t)(b - a);
+    // dtype lives just before data_offsets in this tensor's object
+    const char *dt = doff;
+    while (dt > p && *dt != '{') dt--;
+    out->is_u32 = strstr(dt, "\"U32\"") != nullptr && strstr(dt, "\"U32\"") < doff;
+    return 1;
 }
 
 // ---------- decoders -----------------------------------------------------------
+
+// Unified k-bit decoder.
+//
+// Confirmed from the real repo (2026-12-04, layer_00_packed.safetensors):
+//   - lm8/lm6 ship codes as U8  : direct k-bit values, byte-packed, MSB-first.
+//   - rtr4/ht3 ship codes as U32: k-bit LEVEL INDICES into the fmt's `levels`
+//     table (e.g. rtr4 -> 256 entries, ht3 -> 1024), packed 32-bit words wide.
+//   - `signs_in` / `signs_out` are separate F16/I8 tensors applied per column /
+//     per row (the "rot" in rtr = rotational sign trick).
+//   - `scales` is per-row F16.
+// Bit order within a word is MSB-first: element c occupies bits
+// [c*k, c*k + k) of the concatenated stream, word (c*k/32), shift (c*k%32)
+// read from the high end of that word.
+static void decode_kbits(const void *codes, int is_u32, const float *levels,
+                         const float *signs_in, const signed char *signs_out,
+                         const float *scales, uint32_t m, uint32_t n, uint32_t k,
+                         int has_levels, float *out) {
+    const uint32_t nlevels = 1u << k;
+    for (uint32_t r = 0; r < m; r++) {
+        // row start in the flat bit stream
+        uint64_t row_bit0 = (uint64_t)r * n * k;
+        for (uint32_t c = 0; c < n; c++) {
+            const uint64_t bitpos = row_bit0 + (uint64_t)c * k;
+            uint32_t v;
+            if (is_u32) {
+                const uint32_t word_idx = (uint32_t)(bitpos / 32u);
+                const uint32_t hi = 31u - (uint32_t)(bitpos % 32u); // MSB-first
+                const uint32_t *w = (const uint32_t *)codes;
+                if (hi + 1u >= k) {
+                    v = (w[word_idx] >> (hi + 1u - k)) & ((1u << k) - 1u);
+                } else {
+                    // value straddles two words
+                    const uint32_t lo = hi + 1u;
+                    const uint32_t high_part = w[word_idx] & ((1u << lo) - 1u);
+                    const uint32_t low_bits = k - lo;
+                    v = (high_part << low_bits) |
+                        (w[word_idx + 1u] >> (32u - low_bits));
+                }
+            } else {
+                const uint32_t byte_idx = (uint32_t)(bitpos / 8u);
+                const uint32_t hi = 7u - (uint32_t)(bitpos % 8u);
+                const unsigned char *b = (const unsigned char *)codes;
+                if (hi + 1u >= k) {
+                    v = ((uint32_t)b[byte_idx] >> (hi + 1u - k)) & ((1u << k) - 1u);
+                } else {
+                    const uint32_t lo = hi + 1u;
+                    const uint32_t high_part = (uint32_t)b[byte_idx] & ((1u << lo) - 1u);
+                    const uint32_t low_bits = k - lo;
+                    v = (high_part << low_bits) |
+                        ((uint32_t)b[byte_idx + 1u] >> (8u - low_bits));
+                }
+            }
+            float val;
+            if (has_levels && levels != nullptr && v < nlevels) {
+                val = levels[v];
+            } else {
+                // lm*: signed k-bit two's complement
+                const int32_t sign = 1 << (k - 1);
+                int32_t sv = (int32_t)v;
+                if (sv & sign) {
+                    sv -= (int32_t)(1u << k);
+                }
+                val = (float)sv;
+            }
+            // per-column sign flip (signs_in) and per-row sign flip (signs_out)
+            if (signs_in != nullptr) {
+                val *= signs_in[c];
+            }
+            if (signs_out != nullptr) {
+                val *= (float)signs_out[r];
+            }
+            out[(size_t)r * n + c] = val * scales[r];
+        }
+    }
+}
 
 // lm*: byte-packed k-bit codes, MSB-first within each byte.
 static void decode_lm(const unsigned char *codes, const float *scales, uint32_t m,
@@ -354,28 +455,47 @@ int main(int argc, char **argv) {
         char codes_name[192], scales_name[192];
         snprintf(codes_name, sizeof(codes_name), "%s_codes", L->name);
         snprintf(scales_name, sizeof(scales_name), "%s_scales", L->name);
-        size_t clen = 0, slen = 0;
-        const unsigned char *codes = st_tensor(&st, codes_name, &clen);
-        const unsigned char *scb = st_tensor(&st, scales_name, &slen);
+        (void)codes_name;
 
         if (kb > 0) {
-            const size_t expect_row = ((size_t)L->n * kb + 7u) / 8u;
-            const size_t expect = (size_t)L->m * expect_row;
-            if (codes == nullptr || scb == nullptr) {
+            st_tensor_t tc, sc, lv, sin, sout;
+            const int have_codes = st_tensor2(&st, codes_name, &tc);
+            const int have_scales = st_tensor2(&st, scales_name, &sc);
+            if (!have_codes || !have_scales) {
                 printf("  %-46s fmt=%-5s m=%-5u n=%-5u  MISSING tensors\n", L->name, L->fmt,
                        L->m, L->n);
                 continue;
             }
-            if (clen != expect) {
-                printf("  %-46s fmt=%-5s m=%-5u n=%-5u  SIZE MISMATCH got=%zu want=%zu\n",
-                       L->name, L->fmt, L->m, L->n, clen, expect);
+            // size check in ELEMENTS: U32 words vs U8 bytes
+            const size_t words = ((size_t)L->n * kb + 31u) / 32u;
+            const size_t bytes = ((size_t)L->n * kb + 7u) / 8u;
+            const size_t expect = tc.is_u32 ? (size_t)L->m * words * 4u
+                                            : (size_t)L->m * bytes;
+            if (tc.bytes != expect) {
+                printf("  %-46s fmt=%-5s m=%-5u n=%-5u  SIZE MISMATCH got=%zu want=%zu (%s)\n",
+                       L->name, L->fmt, L->m, L->n, tc.bytes, expect,
+                       tc.is_u32 ? "U32" : "U8");
                 continue;
             }
-            // decode and re-emit as packed int8 (per-row scales preserved)
+            // optional levels table (rtr*/ht*): <name>_levels
+            char lv_name[192];
+            snprintf(lv_name, sizeof(lv_name), "%s_levels", L->name);
+            const int have_levels = st_tensor2(&st, lv_name, &lv);
+            char sin_name[192], sout_name[192];
+            snprintf(sin_name, sizeof(sin_name), "%s_signs_in", L->name);
+            snprintf(sout_name, sizeof(sout_name), "%s_signs_out", L->name);
+            const int have_sin = st_tensor2(&st, sin_name, &sin);
+            const int have_sout = st_tensor2(&st, sout_name, &sout);
+            const float *lvp = have_levels ? (const float *)lv.data : nullptr;
+            const float *sinp = have_sin ? (const float *)sin.data : nullptr;
+            const signed char *soutp =
+                have_sout ? (const signed char *)sout.data : nullptr;
             float *W = xmalloc((size_t)L->m * L->n * 4);
-            decode_lm(codes, (const float *)scb, L->m, L->n, (uint32_t)kb, W);
-            printf("  %-46s fmt=%-5s m=%-5u n=%-5u k=%u  DECODED ok (%zu code bytes)\n",
-                   L->name, L->fmt, L->m, L->n, (uint32_t)kb, clen);
+            decode_kbits(tc.data, tc.is_u32, lvp, sinp, soutp, (const float *)sc.data,
+                         L->m, L->n, (uint32_t)kb, have_levels, W);
+            printf("  %-46s fmt=%-5s m=%-5u n=%-5u k=%u  DECODED ok (%s, %zu bytes%s)\n",
+                   L->name, L->fmt, L->m, L->n, (uint32_t)kb, tc.is_u32 ? "U32" : "U8",
+                   tc.bytes, have_levels ? ", levels" : "");
             if (i8_out != nullptr) {
                 // per-row requantize to int8 (same header as touka_pack_hdr)
                 const size_t codes8 = (size_t)L->m * L->n;
@@ -425,14 +545,15 @@ int main(int argc, char **argv) {
             continue;
         }
         // codebook formats: report the evidence rather than guessing
-        const size_t direct = (size_t)L->m * (((size_t)L->n * L->k + 7u) / 8u);
+        st_tensor_t tc;
+        const int have_codes = st_tensor2(&st, codes_name, &tc);
         printf("  %-46s fmt=%-5s m=%-5u n=%-5u k=%u K=%-5u g=%u hash=0x%llx out_rot=%d"
-               "  DRAFT codes=%zu (direct would be %zu, %.1fx compressed)\n",
+               "  codes=%s %zu elems (k-bit stream: %s)\n",
                L->name, L->fmt, L->m, L->n, L->k, L->K, L->g,
                (unsigned long long)L->hash_mult, L->out_rot,
-               codes != nullptr ? clen : 0u, direct,
-               codes != nullptr && direct != 0 ? (double)direct / (double)(clen ? clen : 1)
-                                                : 0.0);
+               have_codes ? (tc.is_u32 ? "U32" : "U8") : "--",
+               have_codes ? tc.bytes / (tc.is_u32 ? 4u : 1u) : 0u,
+               tc.is_u32 ? "index" : "direct");
         draft++;
     }
     printf("refmt: %u linear(s) decoded, %u DRAFT (codebook formats)\n", supported, draft);
