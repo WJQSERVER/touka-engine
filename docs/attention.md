@@ -50,8 +50,8 @@ query head 共享读取（消除 3× 冗余流量）。
 
 - **ABI v1 冻结**：`attn_k8v4_gqa3` 签名不变；分页、split-K 等能力通过插件私有 `_dev` 导出暴露，
   由上层调度器（Phase 3 pager）调用，避免频繁 bump ABI。
-- **scratch 生命周期**：split-K 的 partial 缓冲由插件按需 `cudaMalloc`（当前为进程级全局，
-  多 stream 并发调用同一算子需要后续加 per-stream scratch）。
+- **scratch 生命周期**：split-K 的 partial 缓冲由插件按需 `cudaMalloc`，**按 stream 分槽**
+  （`g_attn_scratch[stream]`），多 stream 并发调用不会互相覆盖；`shutdown` 时释放。
 - **正确性基线**：CPU REFERENCE oracle（`attn_k8v4_gqa3`）为唯一判定标准；
   分页路径的 oracle 镜像同一 online-softmax 代数（逻辑 token 升序）。
 
