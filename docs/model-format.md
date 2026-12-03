@@ -169,6 +169,48 @@ offset 32..63: reserved
 
 ## 9. 差异追踪表
 
-| # | 差异点 | DRAFT 假设 | 官方行为 | 处置 |
-|---|---|---|---|---|
-| — | （待官方仓库到位后填写） | — | — | — |
+> **2026-12-04：官方仓库已可访问**（`shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB`，
+> HF API sha `5e4fec65`，lastModified 2026-11-30，9602 downloads）。以下差异来自
+> `colab/inspect_repo.py` 的元数据探查（文件清单 + safetensors 头部，未下载权重）。
+
+### 9.1 仓库结构对照
+
+| 官方实际 | 我们的 DRAFT 假设 | 判定 |
+|---|---|---|
+| `layer_00..23_{cold.bin, meta.json, packed.safetensors}` 三件套 × **24 层** | 任意层数 + cold.bin 单文件 | ✅ 接近（逐层三件套）；**层数 = 24** |
+| `split.json` + `manifest.json` 双清单 | split.json 单清单 | ⚠️ 多一个 manifest.json，schema 待解析 |
+| `luts.safetensors`（全局码本） | trellis 码本驻留 smem | ⚠️ 码本是**文件级**张量，非每层内嵌 |
+| `routers_effort0.safetensors` | 路由器在层内 | ⚠️ 路由器独立成文件（"effort0" 暗示多 effort 档） |
+| `l18_memory_flash.bin` + `l18_memory_ram.safetensors` | l18 单一混合记忆 | ⚠️ flash/RAM 分离存放 |
+| `head_packed.safetensors` + `embed_int8.bin` | 词表在 safetensors 内 | ⚠️ 词表独立 int8 bin |
+
+### 9.2 架构差异（重大）
+
+| 项 | 官方实际（safetensors 头反推） | 我们原假设 | 影响 |
+|---|---|---|---|
+| **attention 类型** | `lin_self_attn_{q,k,v,o}` + `relative_position_bias` —— **线性自注意力** | 标准 softmax attention + KV cache | **KV cache 容量问题可能整体不存在**；K8V4/分页 attention 的定位从"必需"降为"保险" |
+| **hidden_size** | **2304**（`signs_in: [2304]`、`pkm.w_q: [512, 2304]` 反复出现） | 512~4096 测试几何 | 所有 bench 几何需重校 |
+| **层数** | **24** | 32 | 容量账 ×0.75 |
+| **MoE 专家** | `gu_ht2/ht3`（gate-up，56 专家）+ `dn_ht2/ht3`（down，46+10） | 每层统一 expert 结构 | down 投影分组，dispatch 要适配 |
+| **L18 记忆** | PKM `k1/k2: [4, 1024, 64]`（4×1024 slots，64 维）+ 双 oblique 树（4545 + 333 节点） | 1M-slot PKM + rank-16 树 | 规模差 ~256×，实现规划重写 |
+
+### 9.3 量化格式差异（重大）
+
+官方是 **Trellis 分层码本**，不是朴素 int8：
+
+```
+<proj>_codes:  [out, K/16]   码字流（每码字覆盖 16 输入维）
+<proj>_scales: [out]         per-row scale
+<proj>_signs_in: [in]        输入符号向量（signs_in/signs_out 成对）
+<proj>_levels: [256]/[64]    码本电平
+```
+
+且 `head_packed` 显示 **b0..b7 八级码本**（levels 256/256/256/64/64/...，`b7_codes: [68986, 144]`），
+与我们单级 `TOUKA_TRELLIS_CODEBOOK = 4096` 假设不同。**dequant kernel 需按此重设计。**
+
+### 9.4 待第二轮探查确认
+
+- config.json：真实 head 数、head_dim、滑窗/全局层分布
+- manifest.json / split.json schema
+- layer_XX_meta.json 内容（每层几何）
+- cold.bin 页表布局（§4 DRAFT-TBD 的答案）
