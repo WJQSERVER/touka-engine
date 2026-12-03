@@ -2311,9 +2311,8 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_lin_attn_dev(
         if (qe != cudaSuccess) {
             return (int)qe;
         }
-        if (cap > 1024) {
-            cap -= 1024;
-        }
+        // This kernel uses no static shared memory, so the full opt-in cap is
+        // available for the dynamic state tile.
         const cudaError_t ae = cudaFuncSetAttribute(
             reinterpret_cast<const void *>(k_lin_attn_decode),
             cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
