@@ -254,15 +254,62 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
 // Standalone INT8 IMMA GEMM entry (validation only — the vtable ABI stays frozen;
 // the real loader will call the equivalent packed-weight path once the quant
 // format lands in docs/model-format.md).
+// Layouts mirror the oracle: A is M*K int8 row-major, B is N*K int8 row-major,
+// C is N*M float row-major. Args are HOST pointers; device staging is internal.
 extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
-    const signed char *A, const signed char *B, float *C, unsigned M, unsigned N, unsigned K) {
-    if (A == nullptr || B == nullptr || C == nullptr || M == 0 || N == 0 || K == 0) {
+    const signed char *A, const signed char *B, float *out, unsigned M, unsigned N, unsigned K) {
+    if (A == nullptr || B == nullptr || out == nullptr || M == 0 || N == 0 || K == 0) {
         return -1;
     }
-    const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
-    k_gemm_imma_int8<<<grid, 256>>>(A, B, C, M, N, K);
-    const cudaError_t e = cudaDeviceSynchronize();
-    return (int)e; // raw cudaError_t for diagnostics (0 == cudaSuccess)
+    const size_t a_elems = (size_t)M * K;
+    const size_t b_elems = (size_t)N * K;
+    const size_t c_elems = (size_t)M * N;
+
+    signed char *dA = nullptr;
+    signed char *dB = nullptr;
+    float *dC = nullptr;
+    cudaError_t e = cudaMalloc(&dA, a_elems);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMalloc(&dB, b_elems);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMalloc(&dC, c_elems * sizeof(float));
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMemcpy(dA, A, a_elems, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMemcpy(dB, B, b_elems, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    {
+        const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
+        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K);
+        e = cudaDeviceSynchronize();
+    }
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMemcpy(out, dC, c_elems * sizeof(float), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    cudaFree(dA);
+    cudaFree(dB);
+    cudaFree(dC);
+    return 0;
+
+cleanup_fail:
+    cudaFree(dA);
+    cudaFree(dB);
+    cudaFree(dC);
+    return (int)e;
 }
 
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
