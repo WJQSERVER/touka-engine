@@ -28,6 +28,9 @@ target_link_libraries(touka_loader PUBLIC touka_pal touka_util)
 add_library(touka_backend_cpu STATIC backends/cpu/cpu_backend.c)
 target_include_directories(touka_backend_cpu PUBLIC ${TOUKA_INCLUDE_DIR})
 target_link_libraries(touka_backend_cpu PUBLIC touka_pal touka_util)
+if(UNIX)
+    target_link_libraries(touka_backend_cpu PUBLIC m) # expf/sqrtf
+endif()
 
 add_library(touka_testutil STATIC
     testutil/fake_model.c

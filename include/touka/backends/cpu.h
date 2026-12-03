@@ -24,6 +24,10 @@ typedef enum touka_cpu_mode {
 //   trellis_gemv      out[M] fp32 | w_packed = M×K fp32 row-major | x[K] fp32
 //   prefill_gemm_idot out[N×M] fp32 | w_packed = M×K fp32 row-major |
 //                     x_q8 = N×K (fp32 in REFERENCE mode; int8+NATIVE later)
+//   attn_k8v4_gqa3    geometry passed explicitly: num_kv_heads (Hq = 3×Hkv),
+//                     head_dim; out/q = Hq×D fp32, caches = Hkv×S×D fp32
+//                     head-major (S = seq_len); sliding layers (!is_global)
+//                     attend tokens [S - window_size, S), global layers [0, S)
 //
 // "trellis"/"q8" in the names reflect the eventual packed-compute ABI; in
 // REFERENCE mode the oracle consumes plain fp32 (the A1 consistency ladder

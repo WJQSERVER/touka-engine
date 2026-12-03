@@ -72,8 +72,8 @@ int main(void) {
     CHECK(ops->prefill_gemm_idot(nullptr, nullptr, nullptr, 0, 0, 0, 0) == TOUKA_ERR_INVALID_ARG);
     CHECK(ops->trellis_moe_fused(nullptr, nullptr, nullptr, nullptr, 0, 0, 0) ==
           TOUKA_ERR_UNSUPPORTED);
-    CHECK(ops->attn_k8v4_gqa3(nullptr, nullptr, nullptr, nullptr, 0, 0, false, 0) ==
-          TOUKA_ERR_UNSUPPORTED);
+    CHECK(ops->attn_k8v4_gqa3(nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, false, 0) ==
+          TOUKA_ERR_INVALID_ARG);
     CHECK(ops->l18_hybrid_memory(nullptr, nullptr, nullptr, 0, 0) == TOUKA_ERR_UNSUPPORTED);
 
     // mode validation

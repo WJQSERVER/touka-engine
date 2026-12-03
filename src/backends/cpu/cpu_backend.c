@@ -7,11 +7,14 @@
 #include "touka/log.h"
 #include "touka/metrics.h"
 #include "touka/pal.h"
+#include <math.h>
 #include <stdarg.h>
 #include <stdckdint.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define TOUKA_CPU_BUF_MAGIC 0x544F554Bu // 'T' 'O' 'U' 'K'
 #define TOUKA_CPU_HDR_BYTES 64u
@@ -354,19 +357,113 @@ static touka_status_t cpu_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packe
     return TOUKA_OK;
 }
 
+// REFERENCE attention oracle (GQA-3, single decode step): for each query head
+// h, kv-head = h/3; scores s_t = dot(q[h], K[kv][t]) / sqrt(D) over the
+// attended token range (sliding window unless is_global); stable softmax
+// (max-subtraction); out[h] = Σ p_t * V[kv][t] in index order. All fp32,
+// sequential accumulation (A1 oracle semantics). Buffer contract: cpu.h.
 static touka_status_t cpu_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
-                                         touka_buf_t v_cache, uint32_t seq_len,
-                                         uint32_t window_size, bool is_global,
-                                         uint32_t stream_id) {
-    (void)out;
-    (void)q;
-    (void)k_cache;
-    (void)v_cache;
-    (void)seq_len;
-    (void)window_size;
-    (void)is_global;
-    (void)stream_id;
-    TOUKA_CPU_NOT_IMPL("attn_k8v4_gqa3");
+                                         touka_buf_t v_cache, uint32_t num_kv_heads,
+                                         uint32_t head_dim, uint32_t seq_len, uint32_t window_size,
+                                         bool is_global, uint32_t stream_id) {
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (num_kv_heads == 0 || head_dim == 0 || seq_len == 0) {
+        set_err("attn_k8v4_gqa3: degenerate geometry (kv=%u D=%u S=%u)", num_kv_heads, head_dim,
+                seq_len);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (!is_global && window_size == 0) {
+        set_err("attn_k8v4_gqa3: sliding layer requires window_size > 0");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    uint32_t hq = 0;
+    if (ckd_mul(&hq, num_kv_heads, 3u)) {
+        set_err("attn_k8v4_gqa3: head count overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    size_t q_bytes = 0;
+    size_t kv_bytes = 0;
+    if (ckd_mul(&q_bytes, (size_t)hq, (size_t)head_dim) ||
+        ckd_mul(&q_bytes, q_bytes, sizeof(float)) ||
+        ckd_mul(&kv_bytes, (size_t)num_kv_heads * (size_t)seq_len, (size_t)head_dim) ||
+        ckd_mul(&kv_bytes, kv_bytes, sizeof(float))) {
+        set_err("attn_k8v4_gqa3: geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(out, 0, q_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(q, 0, q_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(k_cache, 0, kv_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(v_cache, 0, kv_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+
+    const uint32_t start = is_global ? 0u : (seq_len > window_size ? seq_len - window_size : 0u);
+    const size_t attended = (size_t)seq_len - start;
+    float *scores = (float *)malloc(attended * sizeof(float));
+    if (scores == nullptr) {
+        set_err("attn_k8v4_gqa3: out of memory (%zu score slots)", attended);
+        return TOUKA_ERR_NOMEM;
+    }
+
+    const float *qp = (const float *)cpu_buf_payload(q);
+    const float *kp = (const float *)cpu_buf_payload(k_cache);
+    const float *vp = (const float *)cpu_buf_payload(v_cache);
+    float *op = (float *)cpu_buf_payload(out);
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    const size_t d = head_dim;
+
+    for (uint32_t h = 0; h < hq; h++) {
+        const uint32_t kvh = h / 3u;
+        const float *qh = qp + (size_t)h * d;
+        const float *kbase = kp + (size_t)kvh * (size_t)seq_len * d;
+        const float *vbase = vp + (size_t)kvh * (size_t)seq_len * d;
+
+        // pass 1: scores + max (sequential)
+        float smax = -INFINITY;
+        for (size_t t = 0; t < attended; t++) {
+            const float *kt = kbase + (size_t)(start + t) * d;
+            float acc = 0.0f;
+            for (size_t j = 0; j < d; j++) {
+                acc += qh[j] * kt[j];
+            }
+            acc *= scale;
+            scores[t] = acc;
+            if (acc > smax) {
+                smax = acc;
+            }
+        }
+        // pass 2: softmax denominator (sequential)
+        float sum = 0.0f;
+        for (size_t t = 0; t < attended; t++) {
+            sum += expf(scores[t] - smax);
+        }
+        const float inv = 1.0f / sum;
+        // pass 3: weighted value accumulation (index order)
+        float *oh = op + (size_t)h * d;
+        for (size_t j = 0; j < d; j++) {
+            float acc = 0.0f;
+            for (size_t t = 0; t < attended; t++) {
+                const float p = expf(scores[t] - smax) * inv;
+                acc += p * vbase[(size_t)(start + t) * d + j];
+            }
+            oh[j] = acc;
+        }
+    }
+    free(scores);
+    return TOUKA_OK;
 }
 
 static touka_status_t cpu_l18_hybrid_memory(touka_buf_t residual, touka_buf_t pkm_flash,

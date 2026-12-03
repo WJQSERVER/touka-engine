@@ -87,9 +87,13 @@ typedef struct touka_tensor_ops {
     touka_status_t (*prefill_gemm_idot)(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
                                         uint32_t M, uint32_t N, uint32_t K, uint32_t stream_id);
     // 16-row paired head-major K8V4 attention (GQA-3), single-pass paged
-    // flash-decoding above TOUKA_K8V4_SWITCH_TOKENS.
+    // flash-decoding above TOUKA_K8V4_SWITCH_TOKENS. Geometry is explicit:
+    // Hq = 3 * num_kv_heads, q/out = [Hq×head_dim], caches = [Hkv×seq_len×head_dim]
+    // head-major (token-minor). Sliding layers (!is_global) attend tokens
+    // [seq_len - window_size, seq_len).
     touka_status_t (*attn_k8v4_gqa3)(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
-                                     touka_buf_t v_cache, uint32_t seq_len, uint32_t window_size,
+                                     touka_buf_t v_cache, uint32_t num_kv_heads,
+                                     uint32_t head_dim, uint32_t seq_len, uint32_t window_size,
                                      bool is_global, uint32_t stream_id);
     // Layer-18 hybrid memory: 1M-slot product-key lookup + rank-16 oblique-tree
     // local LoRA, executed device-side.
