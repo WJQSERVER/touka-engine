@@ -882,14 +882,54 @@ __global__ void k_attn_fa_tile(float *scratch, const float *q, const float *K,
         nxt = tmp;
     }
 
-    #pragma unroll
-    for (unsigned j = 0; j < 3u; ++j) {
-        float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) +
-                                 (kvh * 3u + j)) * stride);
-        dst[0] = m[j];
-        dst[1] = l[j];
-        for (unsigned i = 0; i < per_lane; ++i) {
-            dst[2u + lane + i * 32u] = acc[j][i];
+    // The 8 warps each hold a partial online-softmax state over their token
+    // range; merge them in shared memory (same algebra as k_attn_merge) so a
+    // single consistent state is written to the split scratch slot.
+    __shared__ float warp_m[8][3];
+    __shared__ float warp_l[8][3];
+    __shared__ float warp_acc[8][3][8]; // per_lane <= 8
+    if (lane == 0u) {
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            warp_m[warp][j] = m[j];
+            warp_l[warp][j] = l[j];
+            for (unsigned i = 0; i < per_lane; ++i) {
+                warp_acc[warp][j][i] = acc[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            float mm = -INFINITY;
+            float ll = 0.0f;
+            float aacc[8];
+            for (unsigned i = 0; i < per_lane; ++i) {
+                aacc[i] = 0.0f;
+            }
+            for (unsigned w = 0; w < warps; ++w) {
+                const float m2 = warp_m[w][j];
+                const float l2 = warp_l[w][j];
+                if (l2 <= 0.0f) {
+                    continue;
+                }
+                const float new_m = fmaxf(mm, m2);
+                const float s_old = __expf(mm - new_m);
+                const float s_new = __expf(m2 - new_m);
+                ll = ll * s_old + l2 * s_new;
+                for (unsigned i = 0; i < per_lane; ++i) {
+                    aacc[i] = aacc[i] * s_old + warp_acc[w][j][i] * s_new;
+                }
+                mm = new_m;
+            }
+            float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) +
+                                     (kvh * 3u + j)) * stride);
+            dst[0] = mm;
+            dst[1] = ll;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                dst[2u + lane + i * 32u] = aacc[i];
+            }
         }
     }
 }
@@ -919,9 +959,10 @@ __global__ void k_lin_attn_decode(float *out, const float *q, const float *k,
     const float *vh = v + static_cast<size_t>(kvh) * D;
 
     // S = S * decay + k (v)^T  — lane owns columns [lane, lane+32, lane+64, lane+96]
+    // (matches the CPU oracle exactly: k is NOT pre-scaled by decay)
     for (unsigned i = 0; i < per_lane; ++i) {
         const unsigned col = lane + i * 32u;
-        const float kv = kh[col] * decay;
+        const float kv = kh[col];
         for (unsigned r = 0; r < D; ++r) {
             st[static_cast<size_t>(r) * D + col] = st[static_cast<size_t>(r) * D + col] * decay +
                                                    kv * vh[r];
