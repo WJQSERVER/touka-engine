@@ -62,14 +62,16 @@ find_package(Threads REQUIRED)
 # Plugin validation tools are plain C23 (dlsym only) — defined in every build
 # path (including CUDA plugin-only) so ABI/vtable mistakes are caught by the
 # clang-23 CI before the T4 run.
-foreach(pair IN ITEMS "touka_imma_test:imma_test.c" "touka_gemv_i8_bench:gemv_i8_bench.c")
-    string(REPLACE ":" ";" parts "${pair}")
-    list(GET parts 0 tool)
-    list(GET parts 1 src)
-    add_executable(${tool} tools/${src})
-    target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(${tool} PRIVATE ${CMAKE_DL_LIBS})
-endforeach()
+if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
+    foreach(pair IN ITEMS "touka_imma_test:imma_test.c" "touka_gemv_i8_bench:gemv_i8_bench.c")
+        string(REPLACE ":" ";" parts "${pair}")
+        list(GET parts 0 tool)
+        list(GET parts 1 src)
+        add_executable(${tool} tools/${src})
+        target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(${tool} PRIVATE ${CMAKE_DL_LIBS})
+    endforeach()
+endif()
 
 if(NOT TOUKA_PLUGIN_ONLY)
     enable_testing()
