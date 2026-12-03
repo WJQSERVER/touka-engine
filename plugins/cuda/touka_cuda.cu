@@ -650,7 +650,7 @@ __global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigne
     }
     float sum = 0.0f;
     for (unsigned k = 0; k < top_k; ++k) {
-        wts[k] = expf(wts[k] - lmax);
+        wts[k] = __expf(wts[k] - lmax);
         sum += wts[k];
     }
     const float inv = 1.0f / sum;
@@ -690,7 +690,7 @@ __global__ void k_moe_gateup(const float *hidden, const float *e, float *act,
         u += __shfl_xor_sync(0xffffffffu, u, (int)off, 32);
     }
     if (lane == 0u) {
-        act[row] = (g / (1.0f + expf(-g))) * u; // silu(g) * u, matches the oracle
+        act[row] = (g / (1.0f + __expf(-g))) * u; // silu(g) * u (A3 fp32 tolerance)
     }
 }
 
