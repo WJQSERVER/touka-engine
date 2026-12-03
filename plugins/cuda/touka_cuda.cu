@@ -112,9 +112,9 @@ constexpr int GEMM_BK = 32;
 
 __global__ void k_prefill_gemm_fp16(float *out, const float *w, const float *x, unsigned M,
                                     unsigned N, unsigned K) {
-    __shared__ __half sA[GEMM_BK][GEMM_BM + 8];
-    __shared__ __half sB[GEMM_BK][GEMM_BN + 8];
-    __shared__ float sC[GEMM_BM][GEMM_BN + 8];
+    __shared__ alignas(32) __half sA[GEMM_BK][GEMM_BM + 8];
+    __shared__ alignas(32) __half sB[GEMM_BK][GEMM_BN + 8];
+    __shared__ alignas(32) float sC[GEMM_BM][GEMM_BN + 8];
 
     const unsigned block_m = blockIdx.x * GEMM_BM;
     const unsigned block_n = blockIdx.y * GEMM_BN;
@@ -186,9 +186,9 @@ constexpr int IMMA_BK = 32;
 
 __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
                                  unsigned M, unsigned N, unsigned K) {
-    __shared__ signed char sA[IMMA_BK][IMMA_BM + 16];
-    __shared__ signed char sB[IMMA_BK][IMMA_BN + 16];
-    __shared__ int32_t sC[IMMA_BM][IMMA_BN + 16];
+    __shared__ alignas(32) signed char sA[IMMA_BK][IMMA_BM + 16];
+    __shared__ alignas(32) signed char sB[IMMA_BK][IMMA_BN + 16];
+    __shared__ alignas(32) int32_t sC[IMMA_BM][IMMA_BN + 16];
 
     const unsigned block_m = blockIdx.x * IMMA_BM;
     const unsigned block_n = blockIdx.y * IMMA_BN;
