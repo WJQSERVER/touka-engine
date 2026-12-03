@@ -77,11 +77,16 @@ typedef struct touka_tensor_ops {
     // Decode GEMV for Trellis-packed weights (4 KB codebook in shared memory).
     touka_status_t (*trellis_gemv)(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
                                    uint32_t M, uint32_t K, uint32_t stream_id);
-    // Fused MoE: routing + Trellis decode + SwiGLU + reduction, Top-8 experts via
-    // device-address pointer table.
+    // Fused MoE (decode): routing + Trellis decode + SwiGLU + weighted
+    // reduction. REFERENCE contract: hidden = Σ_k w_k · FFN_{e_k}(hidden),
+    // w = softmax over the top_k selected logits; FFN_e(x) = W_down_e ·
+    // (silu(W_gate_e·x) ⊙ W_up_e·x). Each expert buffer packs
+    // [W_gate I×H | W_up I×H | W_down H×I] fp32 row-major (H = hidden_size,
+    // I = intermediate_size). expert_ptrs/active_ids are host arrays.
     touka_status_t (*trellis_moe_fused)(touka_buf_t hidden, touka_buf_t router_logits,
                                         const touka_buf_t *expert_ptrs,
                                         const uint32_t *active_ids, uint32_t top_k,
+                                        uint32_t hidden_size, uint32_t intermediate_size,
                                         uint32_t layer_idx, uint32_t stream_id);
     // Chunked prefill GEMM: online int8 activation quantization + OpSDot / IMMA.
     touka_status_t (*prefill_gemm_idot)(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,

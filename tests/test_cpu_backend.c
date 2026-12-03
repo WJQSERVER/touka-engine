@@ -66,12 +66,13 @@ int main(void) {
     ops->pinned_free(pin2);
     ops->pinned_free(nullptr); // tolerated no-op
 
-    // operators: gemv/gemm are live in REFERENCE mode (null handles rejected),
-    // the remaining three report UNSUPPORTED until their W2 implementations land
+    // operators: gemv/gemm/attention/moe are live in REFERENCE mode (null
+    // handles rejected); l18 reports UNSUPPORTED until the real
+    // l18_memory_flash.bin layout is pinned (docs DRAFT §5)
     CHECK(ops->trellis_gemv(nullptr, nullptr, nullptr, 0, 0, 0) == TOUKA_ERR_INVALID_ARG);
     CHECK(ops->prefill_gemm_idot(nullptr, nullptr, nullptr, 0, 0, 0, 0) == TOUKA_ERR_INVALID_ARG);
-    CHECK(ops->trellis_moe_fused(nullptr, nullptr, nullptr, nullptr, 0, 0, 0) ==
-          TOUKA_ERR_UNSUPPORTED);
+    CHECK(ops->trellis_moe_fused(nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0) ==
+          TOUKA_ERR_INVALID_ARG);
     CHECK(ops->attn_k8v4_gqa3(nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, false, 0) ==
           TOUKA_ERR_INVALID_ARG);
     CHECK(ops->l18_hybrid_memory(nullptr, nullptr, nullptr, 0, 0) == TOUKA_ERR_UNSUPPORTED);

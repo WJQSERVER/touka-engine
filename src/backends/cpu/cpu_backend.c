@@ -286,15 +286,110 @@ static touka_status_t cpu_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, to
 static touka_status_t cpu_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
                                             const touka_buf_t *expert_ptrs,
                                             const uint32_t *active_ids, uint32_t top_k,
+                                            uint32_t hidden_size, uint32_t intermediate_size,
                                             uint32_t layer_idx, uint32_t stream_id) {
-    (void)hidden;
-    (void)router_logits;
-    (void)expert_ptrs;
-    (void)active_ids;
-    (void)top_k;
     (void)layer_idx;
-    (void)stream_id;
-    TOUKA_CPU_NOT_IMPL("trellis_moe_fused");
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (top_k == 0 || hidden_size == 0 || intermediate_size == 0) {
+        set_err("trellis_moe_fused: degenerate geometry (top_k=%u H=%u I=%u)", top_k, hidden_size,
+                intermediate_size);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (active_ids == nullptr || expert_ptrs == nullptr) {
+        set_err("trellis_moe_fused: null routing inputs");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const size_t H = hidden_size;
+    const size_t I = intermediate_size;
+    size_t h_bytes = 0;
+    size_t e_bytes = 0;
+    if (ckd_mul(&h_bytes, H, sizeof(float)) || ckd_mul(&e_bytes, H, I) ||
+        ckd_mul(&e_bytes, e_bytes, 3u * sizeof(float))) {
+        set_err("trellis_moe_fused: geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(hidden, 0, h_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    for (uint32_t k = 0; k < top_k; k++) {
+        const uint32_t e = active_ids[k];
+        st = buf_check(router_logits, (size_t)e * sizeof(float), sizeof(float));
+        if (st != TOUKA_OK) {
+            return st; // router index out of range
+        }
+        st = buf_check(expert_ptrs[k], 0, e_bytes);
+        if (st != TOUKA_OK) {
+            return st;
+        }
+    }
+
+    // Router softmax over the selected logits only (max-subtract, sequential).
+    float *wts = (float *)malloc((size_t)top_k * sizeof(float));
+    float *act = (float *)malloc(I * sizeof(float));
+    float *out = (float *)malloc(H * sizeof(float));
+    if (wts == nullptr || act == nullptr || out == nullptr) {
+        free(wts);
+        free(act);
+        free(out);
+        set_err("trellis_moe_fused: out of memory");
+        return TOUKA_ERR_NOMEM;
+    }
+    const float *logits = (const float *)cpu_buf_payload(router_logits);
+    float lmax = -INFINITY;
+    for (uint32_t k = 0; k < top_k; k++) {
+        const float l = logits[active_ids[k]];
+        wts[k] = l;
+        if (l > lmax) {
+            lmax = l;
+        }
+    }
+    float sum = 0.0f;
+    for (uint32_t k = 0; k < top_k; k++) {
+        wts[k] = expf(wts[k] - lmax);
+        sum += wts[k];
+    }
+    const float inv = 1.0f / sum;
+    for (uint32_t k = 0; k < top_k; k++) {
+        wts[k] *= inv;
+    }
+
+    // Fused expert FFN with SwiGLU, weighted accumulation into scratch.
+    const float *hp = (const float *)cpu_buf_payload(hidden);
+    memset(out, 0, H * sizeof(float));
+    for (uint32_t k = 0; k < top_k; k++) {
+        const unsigned char *ep = cpu_buf_payload(expert_ptrs[k]);
+        const float *wg = (const float *)ep;                // I×H
+        const float *wu = (const float *)(ep + I * H * 4);  // I×H
+        const float *wd = (const float *)(ep + 2 * I * H * 4); // H×I
+        for (size_t i = 0; i < I; i++) {
+            float g = 0.0f;
+            float u = 0.0f;
+            const float *grow = wg + i * H;
+            const float *urow = wu + i * H;
+            for (size_t j = 0; j < H; j++) {
+                g += grow[j] * hp[j];
+                u += urow[j] * hp[j];
+            }
+            act[i] = (g / (1.0f + expf(-g))) * u; // silu(g) * u
+        }
+        for (size_t j = 0; j < H; j++) {
+            float acc = 0.0f;
+            const float *drow = wd + j * I;
+            for (size_t i = 0; i < I; i++) {
+                acc += drow[i] * act[i];
+            }
+            out[j] += wts[k] * acc;
+        }
+    }
+    memcpy(cpu_buf_payload(hidden), out, H * sizeof(float));
+    free(wts);
+    free(act);
+    free(out);
+    return TOUKA_OK;
 }
 
 // REFERENCE GEMM oracle: out[n][m] = sum_k x[n][k] * W[m][k], sequential fp32

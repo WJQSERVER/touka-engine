@@ -28,6 +28,11 @@ typedef enum touka_cpu_mode {
 //                     head_dim; out/q = Hq×D fp32, caches = Hkv×S×D fp32
 //                     head-major (S = seq_len); sliding layers (!is_global)
 //                     attend tokens [S - window_size, S), global layers [0, S)
+//   trellis_moe_fused geometry explicit: hidden_size (H), intermediate_size
+//                     (I); hidden = Σ_k w_k·FFN_{e_k}(hidden), w = softmax over
+//                     top_k selected logits; expert buffer = [W_gate I×H |
+//                     W_up I×H | W_down H×I] fp32 row-major (SwiGLU FFN);
+//                     expert_ptrs/active_ids are host arrays
 //
 // "trellis"/"q8" in the names reflect the eventual packed-compute ABI; in
 // REFERENCE mode the oracle consumes plain fp32 (the A1 consistency ladder
