@@ -771,6 +771,63 @@ __global__ void k_attn_merge(float *out, const float *scratch, unsigned KV, unsi
     }
 }
 
+// Batch version: the state tile stays in shared memory for the entire token
+// batch, so the state is loaded once and stored once per launch instead of once
+// per token (that round-trip was the dominant cost of the single-token kernel).
+__global__ void k_lin_attn_multi(float *out, const float *q, const float *k,
+                                 const float *v, float *state, unsigned KV,
+                                 unsigned D, unsigned Hq3, unsigned tokens, float decay) {
+    extern __shared__ float smem[];
+    const unsigned kvh = blockIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
+    if (kvh >= KV) {
+        return;
+    }
+    const unsigned per_lane = D >> 5;
+    float *st = state + static_cast<size_t>(kvh) * D * D;
+
+    for (unsigned idx = threadIdx.x; idx < D * D; idx += blockDim.x) {
+        smem[idx] = st[idx];
+    }
+    __syncthreads();
+
+    const size_t qstride = static_cast<size_t>(Hq3) * D;
+    const size_t kstride = static_cast<size_t>(KV) * D;
+    for (unsigned t = 0; t < tokens; ++t) {
+        const float *kh = k + t * kstride + static_cast<size_t>(kvh) * D;
+        const float *vh = v + t * kstride + static_cast<size_t>(kvh) * D;
+
+        for (unsigned idx = threadIdx.x; idx < D * D; idx += blockDim.x) {
+            const unsigned r = idx / D;
+            const unsigned c = idx - r * D;
+            smem[idx] = smem[idx] * decay + kh[c] * vh[r];
+        }
+        __syncthreads();
+
+        for (unsigned j = 0; j < 3u; ++j) {
+            const unsigned h = kvh * 3u + j;
+            if (h >= Hq3) {
+                continue;
+            }
+            const float *qh = q + t * qstride + static_cast<size_t>(h) * D;
+            float *oh = out + t * qstride + static_cast<size_t>(h) * D;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                const unsigned c = lane + i * 32u;
+                float acc = 0.0f;
+                for (unsigned r = 0; r < D; ++r) {
+                    acc += smem[static_cast<size_t>(r) * D + c] * qh[r];
+                }
+                oh[c] = acc;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (unsigned idx = threadIdx.x; idx < D * D; idx += blockDim.x) {
+        st[idx] = smem[idx];
+    }
+}
+
 // ---- FA-style tiled attention for the 4 global layers (sm_75) -------------------
 // Real FlashAttention structure: K/V tiles are staged in shared memory and
 // reused by all 3 query heads of the kv head, so each K/V byte is fetched from
@@ -2385,6 +2442,48 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_fa_dev(
         static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
         dOut, g_attn_scratch[0], KV, D, splits * warps, static_cast<unsigned>(stride));
+    return (int)cudaGetLastError();
+}
+
+// Multi-token linear-attention step: one launch advances the recurrent state
+// over a whole token batch, which removes the per-token launch overhead that
+// dominated the single-token path (8 blocks = 20% of the T4's SMs, plus a
+// kernel launch per token on a 2-core Colab vCPU). Tokens must be visited in
+// order — that is inherent to the recurrence.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_lin_attn_multi_dev(
+    const float *dQ, const float *dK, const float *dV, float *dState, float *dOut,
+    uint32_t KV, uint32_t D, uint32_t tokens, float decay) {
+    if (dQ == nullptr || dK == nullptr || dV == nullptr || dState == nullptr ||
+        dOut == nullptr || KV == 0 || D == 0 || tokens == 0 || (D % 32u) != 0u || D > 256u) {
+        return -1;
+    }
+    const size_t smem_bytes = (size_t)D * D * sizeof(float);
+    static int cap_cache = -1;
+    if (cap_cache < 0) {
+        int dev = 0;
+        (void)cudaGetDevice(&dev);
+        int cap = 0;
+        const cudaError_t qe =
+            cudaDeviceGetAttribute(&cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        if (qe != cudaSuccess) {
+            return (int)qe;
+        }
+        const cudaError_t ae = cudaFuncSetAttribute(
+            reinterpret_cast<const void *>(k_lin_attn_decode),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
+        if (ae != cudaSuccess) {
+            return (int)ae;
+        }
+        cap_cache = cap;
+    }
+    if (smem_bytes > (size_t)cap_cache) {
+        return -2;
+    }
+    // Persistent state in shared memory is per-launch, so the whole batch must
+    // run inside one block-grid iteration: launch one block set and loop over
+    // tokens on the device.
+    k_lin_attn_multi<<<KV, 256, smem_bytes, g_streams[0]>>>(
+        dOut, dQ, dK, dV, dState, KV, D, KV * 3u, tokens, decay);
     return (int)cudaGetLastError();
 }
 

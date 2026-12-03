@@ -217,6 +217,101 @@ int main(int argc, char **argv) {
         free(qb); free(kb); free(vb); free(state); free(want); free(got);
     }
 
+    // ==== 1b) linear attention, batched: one launch per token batch ====
+    {
+        typedef int (*lin_multi_fn)(const float *, const float *, const float *, float *, float *,
+                                    uint32_t, uint32_t, uint32_t, float);
+        void *multi_sym = dlsym(h, "touka_tensor_lin_attn_multi_dev");
+        if (multi_sym != nullptr) {
+            lin_multi_fn lin_multi = nullptr;
+            memcpy(&lin_multi, &multi_sym, sizeof(lin_multi));
+            const uint32_t KV = 8u, D = 128u, HQ = 24u;
+            const uint32_t TOKENS = 64u;
+            const float decay = 0.99f;
+            const size_t qn = (size_t)HQ * D;
+            const size_t kn = (size_t)KV * D;
+            float *qb = xmalloc(qn * TOKENS * 4);
+            float *kb = xmalloc(kn * TOKENS * 4);
+            float *vb = xmalloc(kn * TOKENS * 4);
+            for (uint32_t t = 0; t < TOKENS; t++) {
+                for (size_t i = 0; i < qn; i++) qb[(size_t)t * qn + i] = pattern(i + t);
+                for (size_t i = 0; i < kn; i++) {
+                    kb[(size_t)t * kn + i] = pattern(i + t * 131u);
+                    vb[(size_t)t * kn + i] = pattern(i + t * 977u);
+                }
+            }
+            touka_buf_t dq = stage(ops, qb, qn * TOKENS * 4);
+            touka_buf_t dk = stage(ops, kb, kn * TOKENS * 4);
+            touka_buf_t dv = stage(ops, vb, kn * TOKENS * 4);
+            touka_buf_t dst_ = ops->buf_alloc((size_t)KV * D * D * 4, 0);
+            touka_buf_t do_ = ops->buf_alloc(qn * TOKENS * 4, 0);
+            void *z = ops->pinned_alloc((size_t)KV * D * D * 4);
+            memset(z, 0, (size_t)KV * D * D * 4);
+            ops->h2d_async(dst_, 0, z, (size_t)KV * D * D * 4, 0);
+            ops->pinned_free(z);
+            ops->sync_stream(0);
+
+            const double tb0 = now_s();
+            const int rc = lin_multi((const float *)payload_of(dq), (const float *)payload_of(dk),
+                                     (const float *)payload_of(dv), (float *)payload_of(dst_),
+                                     (float *)payload_of(do_), KV, D, TOKENS, decay);
+            if (rc != 0 || ops->sync_stream(0) != TOUKA_OK) {
+                fprintf(stderr, "lin_multi failed rc=%d: %s\n", rc, ops->last_error());
+                return 2;
+            }
+            const double batch_us = (now_s() - tb0) * 1e6;
+
+            // oracle over the same sequence
+            float *state = xmalloc((size_t)KV * D * D * 4);
+            float *want = xmalloc(qn * TOKENS * 4);
+            float *got = xmalloc(qn * TOKENS * 4);
+            memset(state, 0, (size_t)KV * D * D * 4);
+            for (uint32_t t = 0; t < TOKENS; t++) {
+                const float *qt = qb + (size_t)t * qn;
+                const float *kt = kb + (size_t)t * kn;
+                const float *vt2 = vb + (size_t)t * kn;
+                for (uint32_t kvh = 0; kvh < KV; kvh++) {
+                    for (uint32_t r = 0; r < D; r++) {
+                        for (uint32_t c2 = 0; c2 < D; c2++) {
+                            float *stp = state + ((size_t)kvh * D + r) * D + c2;
+                            *stp = *stp * decay + kt[(size_t)kvh * D + c2] *
+                                                        vt2[(size_t)kvh * D + r];
+                        }
+                    }
+                }
+                for (uint32_t hh = 0; hh < HQ; hh++) {
+                    const uint32_t kvh = hh / 3u;
+                    for (uint32_t c2 = 0; c2 < D; c2++) {
+                        float acc = 0.0f;
+                        for (uint32_t r = 0; r < D; r++) {
+                            acc += state[((size_t)kvh * D + r) * D + c2] *
+                                   qt[(size_t)hh * D + r];
+                        }
+                        want[(size_t)t * qn + (size_t)hh * D + c2] = acc;
+                    }
+                }
+            }
+            download(ops, do_, got, qn * TOKENS * 4);
+            double max_abs = 0.0, scale_ref = 1.0;
+            for (size_t i = 0; i < qn * TOKENS; i++) {
+                const double d = fabs((double)got[i] - (double)want[i]);
+                if (d > max_abs) max_abs = d;
+                if (fabs((double)want[i]) > scale_ref) scale_ref = fabs((double)want[i]);
+            }
+            const double tol = 1e-4 * scale_ref;
+            printf("LIN-ATTN batched x%u tok: %6.1f us total (%5.2f us/tok)  max_abs=%.3g "
+                   "(tol=%.3g) %s\n",
+                   TOKENS, batch_us, batch_us / TOKENS, max_abs, tol,
+                   max_abs <= tol ? "PASS" : "FAIL");
+            if (max_abs > tol) {
+                fails++;
+            }
+            ops->buf_free(dq); ops->buf_free(dk); ops->buf_free(dv);
+            ops->buf_free(dst_); ops->buf_free(do_);
+            free(qb); free(kb); free(vb); free(state); free(want); free(got);
+        }
+    }
+
     // ==== 2) FA-tiled vs streaming split-K: S=4096 global layer ====
     {
         const uint32_t KV = 8u, D = 128u, HQ = 24u, S = 4096u;
