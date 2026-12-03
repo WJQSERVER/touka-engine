@@ -2469,7 +2469,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_lin_attn_multi_dev(
             return (int)qe;
         }
         const cudaError_t ae = cudaFuncSetAttribute(
-            reinterpret_cast<const void *>(k_lin_attn_decode),
+            reinterpret_cast<const void *>(k_lin_attn_multi),
             cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
         if (ae != cudaSuccess) {
             return (int)ae;
