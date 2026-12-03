@@ -66,9 +66,9 @@ def main() -> int:
     sh("nvidia-smi")
     sh("nvcc --version")
 
-    # 2) build tooling
+    # 2) build tooling (glslc/libvulkan-dev let the VK backend build with embedded SPIR-V)
     sh("sudo apt-get update -qq")
-    sh("sudo apt-get install -y -qq ninja-build")
+    sh("sudo apt-get install -y -qq ninja-build glslc libvulkan-dev vulkan-tools")
     if not os.path.isdir("/tmp/llvm23"):
         sh(f"wget -q {LLVM_URL} -O /tmp/llvm.tar.xz")
         sh("mkdir -p /tmp/llvm23")
@@ -97,7 +97,7 @@ def main() -> int:
     sh(f"build/src/touka backends {plugin}")
 
     # 6) A3 ladder: CUDA gemv vs CPU REFERENCE oracle + baseline benchmark
-    # 6) A3 ladder: every CUDA fp32 kernel vs the CPU REFERENCE oracle
+    # 6) A3 ladder: every backend kernel vs the CPU REFERENCE oracle — CUDA (nvcc)
     proc = sh(f"build/src/touka ladder {plugin} all", check=False)
     results = [json.loads(m.group(1))
                for m in re.finditer(r"LADDER_RESULT (.*)", proc.stdout or "")]
@@ -106,9 +106,24 @@ def main() -> int:
         return 1
     print(json.dumps(results, indent=2))
     if any(not r.get("pass") for r in results):
-        print("A3 ladder FAILED", file=sys.stderr)
+        print("A3 ladder FAILED (cuda)", file=sys.stderr)
         return 1
-    print(f"\nT4 validation: ALL GREEN ({len(results)} ops)")
+
+    # 7) A3 ladder: Vulkan backend (charter validation target for VK is T4/Turing)
+    vk_proc = sh("build/src/touka ladder vk all", check=False)
+    vk_results = [json.loads(m.group(1))
+                  for m in re.finditer(r"LADDER_RESULT (.*)", vk_proc.stdout or "")]
+    if vk_results:
+        print(json.dumps(vk_results, indent=2))
+        if any(not r.get("pass") and not r.get("skipped") for r in vk_results):
+            print("A3 ladder FAILED (vulkan)", file=sys.stderr)
+            return 1
+        vk_status = f"VK OK ({sum(1 for r in vk_results if r.get('pass'))} pass / "
+        vk_status += f"{sum(1 for r in vk_results if r.get('skipped'))} skipped)"
+    else:
+        vk_status = "VK SKIPPED (backend unavailable on this VM)"
+
+    print(f"\nT4 validation: ALL GREEN ({len(results)} cuda ops; {vk_status})")
     return 0
 
 

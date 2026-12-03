@@ -1,7 +1,7 @@
 #version 450
 // touka-engine — fused MoE, part 2/3: act[i] = silu(W_gate[i]·x) * (W_up[i]·x).
 // Expert payload is one packed buffer: [W_gate I×H | W_up I×H | W_down H×I] fp32.
-layout(local_size_x = 128) in;
+layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) readonly buffer ExpertBuf { float ebuf[]; };
 layout(std430, binding = 1) readonly buffer HiddenBuf { float hid[]; };

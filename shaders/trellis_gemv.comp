@@ -2,7 +2,7 @@
 // touka-engine — trellis_gemv (fp32 oracle semantics): out[i] = sum_j W[i][j] * x[j],
 // sequential accumulation per invocation (A3 ladder parity with the CPU oracle).
 #extension GL_EXT_buffer_reference2 : require
-layout(local_size_x = 256) in;
+layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) writeonly buffer OutBuf { float out_buf[]; };
 layout(std430, binding = 1) readonly buffer WBuf { float w_buf[]; };

@@ -45,6 +45,8 @@ static struct {
     VkInstance instance;
     VkPhysicalDevice phys;
     VkPhysicalDeviceProperties props;
+    uint32_t vendor_id;
+    uint32_t subgroup_size; // 0 = unknown; kernels pick safe defaults
     uint32_t family_compute;
     uint32_t family_transfer;
     bool transfer_dedicated;
@@ -78,6 +80,71 @@ static touka_buf_t vk_buf_alloc(size_t bytes, uint32_t usage_flags);
 static void vk_buf_free(touka_buf_t buf);
 static void vk_kernels_teardown(void);
 static touka_status_t stream_flush(uint32_t stream);
+
+// Per-architecture dispatch tuning (charter: dispatch must respect the
+// Turing(warp32) vs RDNA2(wave32/64) split). Kernels take local_size_x via
+// specialization constant ID 0, sized as a multiple of the device subgroup.
+typedef struct {
+    uint32_t gemv;
+    uint32_t gemm;
+    uint32_t attn;     // one thread per query head
+    uint32_t moe_act;  // one thread per intermediate unit
+    uint32_t moe_reduce; // one thread per output column
+} vk_tuning_t;
+
+static vk_tuning_t g_tune = {256, 256, 32, 128, 128};
+
+static const char *vk_vendor_name(uint32_t vendor_id) {
+    switch (vendor_id) {
+    case 0x10DE:
+        return "NVIDIA";
+    case 0x1002:
+        return "AMD";
+    case 0x8086:
+        return "Intel";
+    case 0x13B5:
+        return "ARM";
+    case 0x5143:
+        return "Qualcomm";
+    default:
+        return "unknown";
+    }
+}
+
+static uint32_t block_for(const uint32_t desired, const uint32_t subgroup) {
+    uint32_t b = desired;
+    const uint32_t sg = subgroup != 0 ? subgroup : 32;
+    b = ((b + sg - 1) / sg) * sg; // round up to a subgroup multiple
+    if (b > 1024u) {
+        b = 1024u;
+    }
+    if (b < sg) {
+        b = sg;
+    }
+    return b;
+}
+
+static void vk_tune(void) {
+    const uint32_t sg = g.subgroup_size != 0 ? g.subgroup_size : 32u;
+    vk_tuning_t t;
+    if (g.vendor_id == 0x10DEu) { // NVIDIA — Turing/Ampere, warp 32
+        t = (vk_tuning_t){256, 256, 32, 128, 128};
+    } else if (g.vendor_id == 0x1002u) { // AMD — RDNA2 prefers wave64 for compute
+        t = (vk_tuning_t){256, 256, 64, 256, 256};
+    } else if (g.vendor_id == 0x8086u) { // Intel — EU SIMD8/16/32
+        t = (vk_tuning_t){128, 128, 32, 128, 128};
+    } else {
+        t = (vk_tuning_t){128, 128, 32, 128, 128};
+    }
+    t.gemv = block_for(t.gemv, sg);
+    t.gemm = block_for(t.gemm, sg);
+    t.attn = block_for(t.attn, sg);
+    t.moe_act = block_for(t.moe_act, sg);
+    t.moe_reduce = block_for(t.moe_reduce, sg);
+    g_tune = t;
+    TOUKA_LOGI("vk dispatch tuning: vendor=%s subgroup=%u gemv=%u gemm=%u attn=%u act=%u reduce=%u",
+               vk_vendor_name(g.vendor_id), sg, t.gemv, t.gemm, t.attn, t.moe_act, t.moe_reduce);
+}
 
 // ---- device & memory selection ------------------------------------------------------
 
@@ -174,6 +241,17 @@ static touka_status_t vk_init(int device_idx, uint64_t vram_budget_bytes) {
     }
     g.phys = devices[pick];
     vkGetPhysicalDeviceProperties(g.phys, &g.props);
+    g.vendor_id = g.props.vendorID;
+    {
+        // Vulkan 1.1 subgroup properties via pNext chain (core since 1.1)
+        VkPhysicalDeviceSubgroupProperties subprops = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &subprops};
+        vkGetPhysicalDeviceProperties2(g.phys, &props2);
+        g.subgroup_size = subprops.subgroupSize;
+    }
     vkGetPhysicalDeviceMemoryProperties(g.phys, &g.memprops);
 
     // queue families: dedicated transfer preferred (no compute bits), else compute
@@ -259,6 +337,7 @@ static touka_status_t vk_init(int device_idx, uint64_t vram_budget_bytes) {
     memset(g.staging, 0, sizeof(g.staging));
     memset(g.cmd_open, 0, sizeof(g.cmd_open));
     g.live_bufs = 0;
+    vk_tune();
     g.inited = true;
     TOUKA_LOGI("vk backend initialized: %s (type=%u, transfer_fam=%u)", g.props.deviceName,
                (unsigned)g.props.deviceType, (unsigned)g.family_transfer);
@@ -856,7 +935,7 @@ static touka_status_t kernel_dispatch(vk_kernel_t *k, const VkBuffer *bufs, uint
 }
 
 static touka_status_t kernel_init(vk_kernel_t *k, const unsigned char *spv, size_t spv_size,
-                                  uint32_t n_bindings, uint32_t push_size) {
+                                  uint32_t n_bindings, uint32_t push_size, uint32_t local_size) {
     if (k->pipeline != VK_NULL_HANDLE) {
         return TOUKA_OK; // already ready
     }
@@ -901,12 +980,24 @@ static touka_status_t kernel_init(vk_kernel_t *k, const unsigned char *spv, size
     if (r != VK_SUCCESS) {
         return vk_err("vkCreatePipelineLayout", r);
     }
+    const VkSpecializationMapEntry spec_entry = {
+        .constantID = 0,
+        .offset = 0,
+        .size = sizeof(uint32_t),
+    };
+    const VkSpecializationInfo spec_info = {
+        .mapEntryCount = 1,
+        .pMapEntries = &spec_entry,
+        .dataSize = sizeof(uint32_t),
+        .pData = &local_size,
+    };
     const VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                   .module = k->module,
-                  .pName = "main"},
+                  .pName = "main",
+                  .pSpecializationInfo = &spec_info},
         .layout = k->pipeline_layout,
     };
     r = vkCreateComputePipelines(g.device, nullptr, 1, &cpci, nullptr, &k->pipeline);
@@ -1045,7 +1136,7 @@ static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, tou
     if (st != TOUKA_OK) {
         return st;
     }
-    st = kernel_init(&g_gemv, spv_trellis_gemv, sizeof(spv_trellis_gemv), 3, 2u * sizeof(uint32_t));
+    st = kernel_init(&g_gemv, spv_trellis_gemv, sizeof(spv_trellis_gemv), 3, 2u * sizeof(uint32_t), g_tune.gemv);
     if (st != TOUKA_OK) {
         return st;
     }
@@ -1057,7 +1148,7 @@ static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, tou
     const VkBuffer bufs[3] = {((struct touka_buf_s *)out)->buf, ((struct touka_buf_s *)w_packed)->buf,
                               ((struct touka_buf_s *)x)->buf};
     const uint32_t pc[2] = {M, K};
-    return kernel_dispatch(&g_gemv, bufs, 3, pc, sizeof(pc), (M + 255u) / 256u, stream_id);
+    return kernel_dispatch(&g_gemv, bufs, 3, pc, sizeof(pc), (M + g_tune.gemv - 1u) / g_tune.gemv, stream_id);
 }
 #else
 static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
@@ -1100,7 +1191,7 @@ static touka_status_t vk_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed
     if (st != TOUKA_OK) {
         return st;
     }
-    st = kernel_init(&g_gemm, spv_prefill_gemm, sizeof(spv_prefill_gemm), 3, 3u * sizeof(uint32_t));
+    st = kernel_init(&g_gemm, spv_prefill_gemm, sizeof(spv_prefill_gemm), 3, 3u * sizeof(uint32_t), g_tune.gemm);
     if (st != TOUKA_OK) {
         return st;
     }
@@ -1114,7 +1205,7 @@ static touka_status_t vk_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed
                               ((struct touka_buf_s *)x_q8)->buf};
     const uint32_t pc[3] = {M, N, K};
     return kernel_dispatch(&g_gemm, bufs, 3, pc, sizeof(pc),
-                           ((uint32_t)((size_t)N * M + 255u)) / 256u, stream_id);
+                           ((uint32_t)((size_t)N * M + g_tune.gemm - 1u)) / g_tune.gemm, stream_id);
 }
 #else
 static touka_status_t vk_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
@@ -1168,7 +1259,7 @@ static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_bu
     if (st != TOUKA_OK) {
         return st;
     }
-    st = kernel_init(&g_attn, spv_attn_gqa3, sizeof(spv_attn_gqa3), 4, 4u * sizeof(uint32_t));
+    st = kernel_init(&g_attn, spv_attn_gqa3, sizeof(spv_attn_gqa3), 4, 4u * sizeof(uint32_t), g_tune.attn);
     if (st != TOUKA_OK) {
         return st;
     }
@@ -1182,7 +1273,7 @@ static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_bu
                               ((struct touka_buf_s *)v_cache)->buf,
                               ((struct touka_buf_s *)out)->buf};
     const uint32_t pc[4] = {num_kv_heads, head_dim, seq_len, start};
-    return kernel_dispatch(&g_attn, bufs, 4, pc, sizeof(pc), (hq + 31u) / 32u, stream_id);
+    return kernel_dispatch(&g_attn, bufs, 4, pc, sizeof(pc), (hq + g_tune.attn - 1u) / g_tune.attn, stream_id);
 }
 #else
 static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
@@ -1245,15 +1336,15 @@ static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t route
     if (st != TOUKA_OK) {
         return st;
     }
-    st = kernel_init(&g_router, spv_moe_router, sizeof(spv_moe_router), 3, sizeof(uint32_t));
+    st = kernel_init(&g_router, spv_moe_router, sizeof(spv_moe_router), 3, sizeof(uint32_t), 1);
     if (st != TOUKA_OK) {
         return st;
     }
-    st = kernel_init(&g_act, spv_moe_act, sizeof(spv_moe_act), 3, 2u * sizeof(uint32_t));
+    st = kernel_init(&g_act, spv_moe_act, sizeof(spv_moe_act), 3, 2u * sizeof(uint32_t), g_tune.moe_act);
     if (st != TOUKA_OK) {
         return st;
     }
-    st = kernel_init(&g_reduce, spv_moe_reduce, sizeof(spv_moe_reduce), 4, 3u * sizeof(uint32_t));
+    st = kernel_init(&g_reduce, spv_moe_reduce, sizeof(spv_moe_reduce), 4, 3u * sizeof(uint32_t), g_tune.moe_reduce);
     if (st != TOUKA_OK) {
         return st;
     }
@@ -1292,7 +1383,7 @@ static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t route
         const VkBuffer act_bufs[3] = {expert_buf, hid_buf, act_buf};
         const uint32_t pc_act[2] = {hidden_size, intermediate_size};
         bst = kernel_dispatch(&g_act, act_bufs, 3, pc_act, sizeof(pc_act),
-                              (intermediate_size + 127u) / 128u, stream_id);
+                              (intermediate_size + g_tune.moe_act - 1u) / g_tune.moe_act, stream_id);
         if (bst != TOUKA_OK) {
             return bst;
         }
@@ -1300,7 +1391,7 @@ static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t route
         const VkBuffer red_bufs[4] = {expert_buf, act_buf, acc_buf, wts_buf};
         const uint32_t pc_red[3] = {hidden_size, intermediate_size, k};
         bst = kernel_dispatch(&g_reduce, red_bufs, 4, pc_red, sizeof(pc_red),
-                              (hidden_size + 127u) / 128u, stream_id);
+                              (hidden_size + g_tune.moe_reduce - 1u) / g_tune.moe_reduce, stream_id);
         if (bst != TOUKA_OK) {
             return bst;
         }

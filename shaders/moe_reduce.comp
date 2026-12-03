@@ -1,6 +1,6 @@
 #version 450
 // touka-engine — fused MoE, part 3/3 (fixed): acc[j] += w_k * dot(W_down[j], act).
-layout(local_size_x = 128) in;
+layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) readonly buffer ExpertBuf { float ebuf[]; };
 layout(std430, binding = 1) readonly buffer ActBuf { float act[]; };

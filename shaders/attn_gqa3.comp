@@ -2,7 +2,7 @@
 // touka-engine — GQA-3 decode attention (fp32 oracle semantics): one invocation
 // per query head; kv head = h / 3; sliding window unless start == 0 covers all.
 // scores = dot(q,k)/sqrt(D), stable softmax, out = sum p_t * v_t.
-layout(local_size_x = 32) in;
+layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) readonly buffer QBuf { float q_buf[]; };
 layout(std430, binding = 1) readonly buffer KBuf { float k_buf[]; };
