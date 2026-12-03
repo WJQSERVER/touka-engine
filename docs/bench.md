@@ -72,6 +72,24 @@ P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known
   quant_delta 是量化本身对 fp32 的偏差（~5%，int4 V 的固有粒度），单列不判 FAIL。
 - 带宽数字低是因为按**解包前的物理流量**计（1.5 B/元素）；等价 fp32 语义流量约为 ×5.3。
 
+## 4c. 官方几何适配算子（2026-12-04，官方仓库探查后）
+
+| 算子 | 几何（官方 config） | 实测 | 正确性 |
+|---|---|---|---|
+| **线性注意力 decode**（20/24 层主路径） | KV=8, D=128, Hq=24 | **1.42–2.02 ms/token** | `max_abs=6.1e-05` PASS（64-token 状态演化对拍） |
+| **FA-tile 全局 attention**（4 层） | KV=8, D=128, S=4096 | **981 µs / 34.2 GB/s** | `max_abs=6.6e-07` PASS，checksum 逐位一致 |
+| **MoE 128 专家 top-8**（batched dispatch） | H=2304, I=1152, E=128 | **1.24 ms** | PASS（相对容差） |
+
+- 线性注意力是 O(1) 状态（20 层共 10 MiB fp32），每 token 262K flops——
+  这是模型 128K/1M 上下文的真正主路径；当前实现 state 驻留 global（strided 访问），
+  下一优化目标是 state 进 shared/register，预期 µs 级。
+- FA-tile（K tile 进 smem 双缓冲 + 3-head 复用）与流式 split-K 在 S=4096 下持平
+  （981 vs 938 µs）：小 S 时 tile 复用收益被 `__syncthreads`/tile 循环开销吃掉。
+  **FA 的真正收益需要 V 也进 tile + 张量核 QKᵀ/PV**，在大 S 下才有量级差——
+  这也再次确认当前实现是"flash-decoding 变体"而非 FA2（见 docs/attention.md）。
+- MoE top-8 batched：2 次 launch 覆盖 8 专家（原 16 次），254 MB 权重流量
+  达 T4 峰值的 64%。
+
 ## 5. MoE / QKV
 
 | 算子 | 几何 | 基线 | 优化后 | 加速比 | 正确性 |
