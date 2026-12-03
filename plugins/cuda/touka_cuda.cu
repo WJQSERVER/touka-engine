@@ -408,69 +408,11 @@ __global__ void k_qkv_fused(const float *wq, const float *wk, const float *wv,
     *out = acc;
 }
 
-// ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
-// head. Online softmax: one pass computes running max + sum (rescaled), the
-// second pass accumulates V. The old 3-pass form recomputed every dot 3×;
-// this is 2× dots. Numerically equivalent to the global-max CPU oracle
-// (A3 tolerance 2e-4); no per-call scratch, oracle-first.
-__global__ void k_attn_gqa3_fp32_2pass(float *out, const float *q, const float *K, const float *V,
-                                 unsigned kv_heads, unsigned D, unsigned S, unsigned window,
-                                 int global) {
-    const unsigned hq = kv_heads * 3u;
-    const unsigned h = blockIdx.x * blockDim.x + threadIdx.x;
-    if (h >= hq) {
-        return;
-    }
-    const unsigned kvh = h / 3u;
-    const unsigned start = global != 0 ? 0u : (S > window ? S - window : 0u);
-    const float *qh = q + static_cast<size_t>(h) * D;
-    const float *kb = K + static_cast<size_t>(kvh) * S * D;
-    const float *vb = V + static_cast<size_t>(kvh) * S * D;
-    const float scale = rsqrtf(static_cast<float>(D));
-
-    // pass 1 — online max + sum exp (rescale when a new max arrives)
-    float m = -INFINITY;
-    float l = 0.0f;
-    for (unsigned t = start; t < S; ++t) {
-        const float *kt = kb + static_cast<size_t>(t) * D;
-        float s = 0.0f;
-        for (unsigned j = 0; j < D; ++j) {
-            s += qh[j] * kt[j];
-        }
-        s *= scale;
-        if (s > m) {
-            const float rescale = __expf(m - s); // 0 when m == -INFINITY
-            l = l * rescale + 1.0f;
-            m = s;
-        } else {
-            l += __expf(s - m);
-        }
-    }
-    const float inv = 1.0f / l;
-
-    // pass 2 — output rows; dot scores are recomputed (cheaper than storing S)
-    float *oh = out + static_cast<size_t>(h) * D;
-    for (unsigned j = 0; j < D; ++j) {
-        float acc = 0.0f;
-        for (unsigned t = start; t < S; ++t) {
-            const float *kt = kb + static_cast<size_t>(t) * D;
-            float s = 0.0f;
-            for (unsigned d = 0; d < D; ++d) {
-                s += qh[d] * kt[d];
-            }
-            const float p = __expf(s * scale - m) * inv;
-            acc += p * vb[static_cast<size_t>(t) * D + j];
-        }
-        oh[j] = acc;
-    }
-}
-
-// Fused single-pass online softmax: dot score, running max/sum and the D
-// output accumulators are updated in the same token loop. The old 2-pass
-// kernel paid O(S·D²) for the output pass (D re-reads of K per head); this is
-// O(S·D). Accumulators live in dynamic shared memory (one D-float slice per
-// query head); 24 heads × 128 dims = 12 KiB on the A3 geometry.
-__global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, const float *V,
+// ---- fp32 attention fallback (GQA-3): one thread per query head, shared-memory
+// accumulators. Used when head_dim is not a multiple of 32 or exceeds 256;
+// the warp-per-head kernel below is the fast path.
+__global__ void k_attn_gqa3_fp32_thread(float *out, const float *q, const float *K,
+                                 const float *V,
                                  unsigned kv_heads, unsigned D, unsigned S, unsigned window,
                                  int global) {
     extern __shared__ float shared_acc[]; // kv_heads * 3 * D floats
@@ -518,6 +460,68 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
     float *oh = out + static_cast<size_t>(h) * D;
     for (unsigned j = 0; j < D; ++j) {
         oh[j] = acc[j] * inv;
+    }
+}
+
+// Contiguous-cache attention, warp per query head: 32 lanes split D
+// (D % 32 == 0, D <= 256), each lane keeps up to 8 output accumulators in
+// registers. The thread-per-head variant stays as fallback for odd head dims.
+__global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, const float *V,
+                                 unsigned kv_heads, unsigned D, unsigned S, unsigned window,
+                                 int global) {
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned h = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (h >= kv_heads * 3u) {
+        return;
+    }
+    const unsigned kvh = h / 3u;
+    const unsigned start = global != 0 ? 0u : (S > window ? S - window : 0u);
+    const float *qh = q + static_cast<size_t>(h) * D;
+    const float *kb = K + static_cast<size_t>(kvh) * S * D;
+    const float *vb = V + static_cast<size_t>(kvh) * S * D;
+    const float scale = rsqrtf(static_cast<float>(D));
+    const unsigned per_lane = D >> 5;
+    float acc[8];
+    for (unsigned i = 0; i < per_lane; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (unsigned t = start; t < S; ++t) {
+        const size_t base = static_cast<size_t>(t) * D;
+        const float *kt = kb + base;
+        const float *vt = vb + base;
+        float local = 0.0f;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            const unsigned j = lane + i * 32u;
+            local += qh[j] * kt[j];
+        }
+        #pragma unroll
+        for (unsigned o = 16; o > 0; o >>= 1) {
+            local += __shfl_xor_sync(0xffffffffu, local, (int)o, 32);
+        }
+        float sc = local * scale;
+        if (sc > m) {
+            const float r = __expf(m - sc);
+            l *= r;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                acc[i] *= r;
+            }
+            m = sc;
+        }
+        const float pr = __expf(sc - m);
+        l += pr;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            const unsigned j = lane + i * 32u;
+            acc[i] += pr * vt[j];
+        }
+    }
+    const float inv = 1.0f / l;
+    float *oh = out + static_cast<size_t>(h) * D;
+    for (unsigned i = 0; i < per_lane; ++i) {
+        const unsigned j = lane + i * 32u;
+        oh[j] = acc[i] * inv;
     }
 }
 
@@ -1185,13 +1189,13 @@ touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k
     const float *d_q = reinterpret_cast<const float *>(buf_payload(q));
     const float *d_k = reinterpret_cast<const float *>(buf_payload(k_cache));
     const float *d_v = reinterpret_cast<const float *>(buf_payload(v_cache));
-    const size_t smem_bytes = static_cast<size_t>(hq) * head_dim * sizeof(float);
-    if (smem_bytes <= 48u * 1024u) {
-        k_attn_gqa3_fp32<<<blocks, threads, smem_bytes, g_streams[stream_id]>>>(
+    if (head_dim % 32u == 0u && head_dim <= 256u) {
+        k_attn_gqa3_fp32<<<(hq_u + 7u) / 8u, 256, 0, g_streams[stream_id]>>>(
             d_out, d_q, d_k, d_v, num_kv_heads, head_dim, seq_len, window_size,
             is_global ? 1 : 0);
     } else {
-        k_attn_gqa3_fp32_2pass<<<blocks, threads, 0, g_streams[stream_id]>>>(
+        const size_t smem_bytes = static_cast<size_t>(hq) * head_dim * sizeof(float);
+        k_attn_gqa3_fp32_thread<<<blocks, threads, smem_bytes, g_streams[stream_id]>>>(
             d_out, d_q, d_k, d_v, num_kv_heads, head_dim, seq_len, window_size,
             is_global ? 1 : 0);
     }
