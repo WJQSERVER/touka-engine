@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # path (including CUDA plugin-only) so ABI/vtable mistakes are caught by the
 # clang-23 CI before the T4 run.
 if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
-    foreach(pair IN ITEMS "touka_imma_test:imma_test.c" "touka_gemv_i8_bench:gemv_i8_bench.c" "touka_qkv_bench:qkv_bench.c" "touka_attn_paged_bench:attn_paged_bench.c" "touka_gemm_bench:gemm_bench.c" "touka_pack_test:pack_test.c" "touka_moe_i8_test:moe_i8_test.c" "touka_refmt_decode:refmt_decode.c" "touka_k8v4_test:k8v4_test.c" "touka_adapt_test:adapt_test.c")
+    foreach(pair IN ITEMS "touka_imma_test:imma_test.c" "touka_gemv_i8_bench:gemv_i8_bench.c" "touka_qkv_bench:qkv_bench.c" "touka_attn_paged_bench:attn_paged_bench.c" "touka_gemm_bench:gemm_bench.c" "touka_pack_test:pack_test.c" "touka_moe_i8_test:moe_i8_test.c" "touka_refmt_decode:refmt_decode.c" "touka_k8v4_test:k8v4_test.c" "touka_adapt_test:adapt_test.c" "touka_sse_smoke:sse_smoke.c")
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 tool)
         list(GET parts 1 src)
@@ -88,6 +88,10 @@ if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
     endif()
     if(TARGET touka_refmt_decode)
         target_link_libraries(touka_refmt_decode PRIVATE m)
+    endif()
+    if(TARGET touka_sse_smoke)
+        target_link_libraries(touka_sse_smoke PRIVATE touka_sse)
+        add_test(NAME sse_smoke COMMAND touka_sse_smoke 18117)
     endif()
     if(TARGET touka_adapt_test)
         target_link_libraries(touka_adapt_test PRIVATE m)

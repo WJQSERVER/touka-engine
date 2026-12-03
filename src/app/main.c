@@ -13,6 +13,9 @@
 // src/app/cmd_ladder.c — `touka ladder` subcommand (A3 ladder + gemv bench).
 int touka_cmd_ladder(int argc, char **argv);
 
+// src/app/cmd_serve.c — `touka serve` (HTTP/1.1 + SSE, Phase 4).
+int touka_cmd_serve(int argc, char **argv);
+
 static int usage(const char *argv0) {
     fprintf(stderr,
             "touka-engine %s — cross-platform heterogeneous LLM inference (C23)\n"
@@ -24,10 +27,13 @@ static int usage(const char *argv0) {
             "  %s ladder <plugin> [M] [K] [rounds]\n"
             "                          A3 consistency ladder + gemv baseline vs CPU oracle\n"
             "\n"
+            "  %s serve [--port N] [--model NAME]\n"
+            "                          HTTP/1.1 + SSE API (/v1/chat/completions, /v1/models)\n"
+            "\n"
             "planned (not yet implemented):\n"
-            "  run / chat / serve / bench  (Phase 4)\n"
-            "  pack                        (Phase 1 W2, test infrastructure)\n",
-            touka_version_string(), argv0, argv0, argv0, argv0);
+            "  run / chat / bench        (Phase 4)\n"
+            "  pack                      (Phase 1 W2, test infrastructure)\n",
+            touka_version_string(), argv0, argv0, argv0, argv0, argv0);
     return 2;
 }
 
@@ -120,6 +126,9 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "ladder") == 0) {
         return touka_cmd_ladder(argc, argv);
+    }
+    if (strcmp(cmd, "serve") == 0) {
+        return touka_cmd_serve(argc, argv);
     }
 
     TOUKA_LOGE("command '%s' is not implemented in the Phase 1 skeleton", cmd);
