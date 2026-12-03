@@ -13,6 +13,7 @@
 
 typedef int (*gemv_i8_fn)(const int8_t *, const int8_t *, float *, uint32_t, uint32_t);
 typedef void *(*payload_fn)(void *);
+typedef const touka_tensor_ops_t *(*plugin_entry_fn)(void);
 
 static uint64_t rng = 0x243f6a8885a308d3ull;
 static int8_t rnd8(void) {
@@ -50,14 +51,22 @@ int main(int argc, char **argv) {
         fprintf(stderr, "dlopen failed: %s\n", dlerror());
         return 2;
     }
-    const touka_tensor_ops_t *ops =
-        *(const touka_tensor_ops_t **)dlsym(h, "touka_tensor_plugin");
-    gemv_i8_fn gemv_i8 = (gemv_i8_fn)dlsym(h, "touka_tensor_gemv_int8_dev");
-    payload_fn payload_of = (payload_fn)dlsym(h, "touka_tensor_buf_payload");
-    if (!ops || !gemv_i8 || !payload_of) {
+    void *entry_sym = dlsym(h, "touka_tensor_plugin");
+    void *gemv_sym = dlsym(h, "touka_tensor_gemv_int8_dev");
+    void *payload_sym = dlsym(h, "touka_tensor_buf_payload");
+    if (!entry_sym || !gemv_sym || !payload_sym) {
         fprintf(stderr, "missing symbols (rebuild plugin)\n");
         return 2;
     }
+    // dlsym() yields a *function address*: call it, never dereference it as a
+    // vtable pointer. memcpy is the portable C23 way to materialize fn ptrs.
+    plugin_entry_fn entry = nullptr;
+    gemv_i8_fn gemv_i8 = nullptr;
+    payload_fn payload_of = nullptr;
+    memcpy(&entry, &entry_sym, sizeof(entry));
+    memcpy(&gemv_i8, &gemv_sym, sizeof(gemv_i8));
+    memcpy(&payload_of, &payload_sym, sizeof(payload_of));
+    const touka_tensor_ops_t *ops = entry();
     if (!touka_tensor_ops_valid(ops)) {
         fprintf(stderr, "plugin ABI mismatch (abi=%u size=%u)\n",
                 ops->abi_version, ops->struct_size);
