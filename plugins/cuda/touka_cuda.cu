@@ -535,68 +535,90 @@ __global__ void k_attn_paged_partial(float *scratch, const float *q, const float
                                      const float *vp, const int32_t *block_table, unsigned KV,
                                      unsigned D, unsigned P, unsigned max_pages, unsigned start,
                                      unsigned S, unsigned chunk, unsigned stride) {
-    // One warp per query head; grid.y selects the token split. Each split
-    // writes a partial (m, l, acc[D]) into scratch for the merge kernel.
+    // One warp per *kv head* (3 query heads share it): the K/V page rows are
+    // fetched once and reused for all three query heads, which removes the 3x
+    // redundant global traffic of the query-head-per-warp variant.
+    // grid.y selects the token split; each split writes partial (m, l, acc[D])
+    // for every query head into scratch.
     const unsigned warp = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
-    const unsigned h = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (h >= KV * 3u) {
-        return;
-    }
+    const unsigned warps = blockDim.x >> 5;
+    const unsigned per_lane = D >> 5;
+    const float scale = rsqrtf(static_cast<float>(D));
     const unsigned begin = start + blockIdx.y * chunk;
     const unsigned end = begin + chunk < S ? begin + chunk : S;
-    const unsigned kvh = h / 3u;
-    const float *qh = q + static_cast<size_t>(h) * D;
-    const float scale = rsqrtf(static_cast<float>(D));
-    const unsigned per_lane = D >> 5;
-    float acc[8];
-    for (unsigned i = 0; i < per_lane; ++i) {
-        acc[i] = 0.0f;
-    }
-    float m = -INFINITY;
-    float l = 0.0f;
-    for (unsigned t = begin; t < end; ++t) {
-        const unsigned pg = t / P;
-        const unsigned off = t - pg * P;
-        const int32_t phys_i = block_table[static_cast<size_t>(kvh) * max_pages + pg];
-        if (phys_i < 0) {
-            continue; // unmapped page (anti-swap eviction)
+
+    for (unsigned kvh = warp; kvh < KV; kvh += warps) {
+        float acc[3][8];
+        float m[3];
+        float l[3];
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            m[j] = -INFINITY;
+            l[j] = 0.0f;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                acc[j][i] = 0.0f;
+            }
         }
-        const size_t base = (static_cast<size_t>(kvh) * max_pages +
-                             static_cast<size_t>(phys_i)) * P * D +
-                            static_cast<size_t>(off) * D;
-        const float *kt = kp + base;
-        const float *vt = vp + base;
-        float local = 0.0f;
-        for (unsigned i = 0; i < per_lane; ++i) {
-            const unsigned j = lane + i * 32u;
-            local += qh[j] * kt[j];
+        for (unsigned t = begin; t < end; ++t) {
+            const unsigned pg = t / P;
+            const unsigned off = t - pg * P;
+            const int32_t phys_i = block_table[static_cast<size_t>(kvh) * max_pages + pg];
+            if (phys_i < 0) {
+                continue; // unmapped page (anti-swap eviction)
+            }
+            const size_t base = (static_cast<size_t>(kvh) * max_pages +
+                                 static_cast<size_t>(phys_i)) * P * D +
+                                static_cast<size_t>(off) * D;
+            const float *kt = kp + base;
+            const float *vt = vp + base;
+            float local[3];
+            local[0] = 0.0f;
+            local[1] = 0.0f;
+            local[2] = 0.0f;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                const unsigned d = lane + i * 32u;
+                const float kv = kt[d];
+                const float vv = vt[d];
+                local[0] += q[(size_t)(kvh * 3u + 0u) * D + d] * kv;
+                local[1] += q[(size_t)(kvh * 3u + 1u) * D + d] * kv;
+                local[2] += q[(size_t)(kvh * 3u + 2u) * D + d] * kv;
+            }
+            #pragma unroll
+            for (unsigned o = 16; o > 0; o >>= 1) {
+                local[0] += __shfl_xor_sync(0xffffffffu, local[0], (int)o, 32);
+                local[1] += __shfl_xor_sync(0xffffffffu, local[1], (int)o, 32);
+                local[2] += __shfl_xor_sync(0xffffffffu, local[2], (int)o, 32);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 3u; ++j) {
+                float sc = local[j] * scale;
+                if (sc > m[j]) {
+                    const float r = __expf(m[j] - sc);
+                    l[j] *= r;
+                    for (unsigned i = 0; i < per_lane; ++i) {
+                        acc[j][i] *= r;
+                    }
+                    m[j] = sc;
+                }
+                const float pr = __expf(sc - m[j]);
+                l[j] += pr;
+                for (unsigned i = 0; i < per_lane; ++i) {
+                    const unsigned d = lane + i * 32u;
+                    acc[j][i] += pr * vt[d];
+                }
+            }
         }
         #pragma unroll
-        for (unsigned o = 16; o > 0; o >>= 1) {
-            local += __shfl_xor_sync(0xffffffffu, local, (int)o, 32);
-        }
-        float sc = local * scale;
-        if (sc > m) {
-            const float r = __expf(m - sc);
-            l *= r;
+        for (unsigned j = 0; j < 3u; ++j) {
+            float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) +
+                                     (kvh * 3u + j)) * stride);
+            dst[0] = m[j];
+            dst[1] = l[j];
             for (unsigned i = 0; i < per_lane; ++i) {
-                acc[i] *= r;
+                dst[2u + lane + i * 32u] = acc[j][i];
             }
-            m = sc;
         }
-        const float pr = __expf(sc - m);
-        l += pr;
-        for (unsigned i = 0; i < per_lane; ++i) {
-            const unsigned j = lane + i * 32u;
-            acc[i] += pr * vt[j];
-        }
-    }
-    float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) + h) * stride);
-    dst[0] = m;
-    dst[1] = l;
-    for (unsigned i = 0; i < per_lane; ++i) {
-        dst[2u + lane + i * 32u] = acc[i];
     }
 }
 
@@ -1386,7 +1408,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
         g_paged_scratch_cap = need;
     }
     const uint32_t chunk = ((S - start) + splits - 1u) / splits;
-    const dim3 grid((hq + 7u) / 8u, splits);
+    const dim3 grid(1u, splits);
     k_attn_paged_partial<<<grid, 256, 0, g_streams[0]>>>(
         g_paged_scratch, dQ, dKPages, dVPages, dBlockTable, KV, D, P, pages, start, S, chunk,
         static_cast<unsigned>(stride));
