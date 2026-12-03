@@ -19,6 +19,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+// NOTE: these must stay at global scope. Including cuda_fp16.h inside an
+// anonymous namespace hides ::__shfl_xor_sync from unqualified lookup and
+// makes every reduction call ambiguous (half/bfloat16 overloads only).
+#include <cuda_fp16.h>
+#include <mma.h>
+using namespace nvcuda;
 
 // C++ TUs on nvcc/g++ may lack <stdckdint.h>; the plugin only needs size_t
 // overflow-checked multiplication.
@@ -102,10 +108,6 @@ __global__ void k_trellis_gemv_fp32(float *out, const float *w, const float *x, 
 // fp16 happens in shared memory, accumulation in fp32 via m16n16k16 WMMA.
 // Layouts: A = W (M×K row-major), B = x viewed as B^T with K×N col_major
 // (= N×K row-major). Tiles: 64×64×32, 8 warps (4×2), warp tile 16×32 (1×2 wmma).
-#include <cuda_fp16.h>
-#include <mma.h>
-using namespace nvcuda;
-
 constexpr int GEMM_BM = 64;
 constexpr int GEMM_BN = 64;
 constexpr int GEMM_BK = 32;
