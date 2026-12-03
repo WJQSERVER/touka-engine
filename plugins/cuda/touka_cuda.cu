@@ -363,7 +363,7 @@ __global__ void k_gemv_int8_dp4a(const int8_t *__restrict__ w, const int8_t *__r
 // second pass accumulates V. The old 3-pass form recomputed every dot 3×;
 // this is 2× dots. Numerically equivalent to the global-max CPU oracle
 // (A3 tolerance 2e-4); no per-call scratch, oracle-first.
-__global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, const float *V,
+__global__ void k_attn_gqa3_fp32_2pass(float *out, const float *q, const float *K, const float *V,
                                  unsigned kv_heads, unsigned D, unsigned S, unsigned window,
                                  int global) {
     const unsigned hq = kv_heads * 3u;
@@ -412,6 +412,62 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
             acc += p * vb[static_cast<size_t>(t) * D + j];
         }
         oh[j] = acc;
+    }
+}
+
+// Fused single-pass online softmax: dot score, running max/sum and the D
+// output accumulators are updated in the same token loop. The old 2-pass
+// kernel paid O(S·D²) for the output pass (D re-reads of K per head); this is
+// O(S·D). Accumulators live in dynamic shared memory (one D-float slice per
+// query head); 24 heads × 128 dims = 12 KiB on the A3 geometry.
+__global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, const float *V,
+                                 unsigned kv_heads, unsigned D, unsigned S, unsigned window,
+                                 int global) {
+    extern __shared__ float shared_acc[]; // kv_heads * 3 * D floats
+    const unsigned hq = kv_heads * 3u;
+    const unsigned h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hq) {
+        return;
+    }
+    const unsigned kvh = h / 3u;
+    const unsigned start = global != 0 ? 0u : (S > window ? S - window : 0u);
+    const float *qh = q + static_cast<size_t>(h) * D;
+    const float *kb = K + static_cast<size_t>(kvh) * S * D;
+    const float *vb = V + static_cast<size_t>(kvh) * S * D;
+    const float scale = rsqrtf(static_cast<float>(D));
+    float *acc = shared_acc + static_cast<size_t>(h) * D;
+    for (unsigned j = 0; j < D; ++j) {
+        acc[j] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (unsigned t = start; t < S; ++t) {
+        const float *kt = kb + static_cast<size_t>(t) * D;
+        float s = 0.0f;
+        for (unsigned j = 0; j < D; ++j) {
+            s += qh[j] * kt[j];
+        }
+        s *= scale;
+        if (s > m) {
+            const float r = __expf(m - s); // 0 on the first token
+            l *= r;
+            for (unsigned j = 0; j < D; ++j) {
+                acc[j] *= r;
+            }
+            m = s;
+        }
+        const float p = __expf(s - m);
+        l += p;
+        const float *vt = vb + static_cast<size_t>(t) * D;
+        for (unsigned j = 0; j < D; ++j) {
+            acc[j] += p * vt[j];
+        }
+    }
+    const float inv = 1.0f / l;
+    float *oh = out + static_cast<size_t>(h) * D;
+    for (unsigned j = 0; j < D; ++j) {
+        oh[j] = acc[j] * inv;
     }
 }
 
@@ -934,12 +990,20 @@ touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k
     const unsigned hq_u = static_cast<unsigned>(hq);
     const unsigned threads = hq_u < 256u ? (hq_u != 0u ? hq_u : 1u) : 256u;
     const unsigned blocks = (hq_u + threads - 1u) / threads;
-    k_attn_gqa3_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
-        reinterpret_cast<float *>(buf_payload(out)),
-        reinterpret_cast<const float *>(buf_payload(q)),
-        reinterpret_cast<const float *>(buf_payload(k_cache)),
-        reinterpret_cast<const float *>(buf_payload(v_cache)), num_kv_heads, head_dim, seq_len,
-        window_size, is_global ? 1 : 0);
+    float *d_out = reinterpret_cast<float *>(buf_payload(out));
+    const float *d_q = reinterpret_cast<const float *>(buf_payload(q));
+    const float *d_k = reinterpret_cast<const float *>(buf_payload(k_cache));
+    const float *d_v = reinterpret_cast<const float *>(buf_payload(v_cache));
+    const size_t smem_bytes = static_cast<size_t>(hq) * head_dim * sizeof(float);
+    if (smem_bytes <= 48u * 1024u) {
+        k_attn_gqa3_fp32<<<blocks, threads, smem_bytes, g_streams[stream_id]>>>(
+            d_out, d_q, d_k, d_v, num_kv_heads, head_dim, seq_len, window_size,
+            is_global ? 1 : 0);
+    } else {
+        k_attn_gqa3_fp32_2pass<<<blocks, threads, 0, g_streams[stream_id]>>>(
+            d_out, d_q, d_k, d_v, num_kv_heads, head_dim, seq_len, window_size,
+            is_global ? 1 : 0);
+    }
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? TOUKA_OK : cuda_err("k_attn_gqa3_fp32 launch", e);
 }
