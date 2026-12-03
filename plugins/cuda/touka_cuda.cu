@@ -2336,7 +2336,20 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_fa_dev(
         return (int)sst;
     }
     const uint32_t chunk = (span + splits - 1u) / splits;
-    // 48 KiB double buffer: 2 * T * D * 4B, T = 48 at D=128
+    // 48 KiB dynamic double buffer + ~1 KiB static (warp merge) exceeds the
+    // 48 KiB default dynamic-smem cap on sm_75, which made every launch fail
+    // with cudaErrorInvalidValue (the kernel silently never ran). Raise the
+    // per-function cap once; T4 tops out at 64 KiB.
+    static bool fa_smem_raised = false;
+    if (!fa_smem_raised) {
+        const cudaError_t ae = cudaFuncSetAttribute(
+            reinterpret_cast<const void *>(k_attn_fa_tile),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 64u * 1024u);
+        if (ae != cudaSuccess) {
+            return (int)ae;
+        }
+        fa_smem_raised = true;
+    }
     const size_t smem_bytes = 2u * static_cast<size_t>(48u) * D * sizeof(float);
     k_attn_fa_tile<<<dim3(KV, splits), 256, smem_bytes, g_streams[0]>>>(
         g_attn_scratch[0], dQ, dK, dV, KV, D, S, start, chunk,
