@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FAKE_DATA_BYTES 176
+#define FAKE_DATA_BYTES 568
 
 static void fill_data(unsigned char *data) {
     // blk.0.attn.q: F32 [4,4] — q[i] = 0.5 * i
@@ -32,6 +32,20 @@ static void fill_data(unsigned char *data) {
     for (unsigned i = 0; i < 64; i++) {
         data[112 + i] = (unsigned char)i;
     }
+    // blk.0.expert0: F32 [48] — MoE expert 0 (3×[4×4] SwiGLU stack)
+    float *e0 = (float *)(data + 176);
+    for (unsigned i = 0; i < 48; i++) {
+        e0[i] = -1.0f + 0.125f * (float)i;
+    }
+    // blk.0.expert1: F32 [48] — MoE expert 1
+    float *e1 = (float *)(data + 368);
+    for (unsigned i = 0; i < 48; i++) {
+        e1[i] = 1.0f - 0.0625f * (float)i;
+    }
+    // blk0.router: F32 [2] — router logits for the two experts
+    float *r = (float *)(data + 560);
+    r[0] = 0.25f;
+    r[1] = -0.5f;
 }
 
 static touka_status_t write_file(const char *dir, const char *name, const void *data, size_t len) {
@@ -65,6 +79,9 @@ touka_status_t touka_fake_model_write(const char *dir) {
         "\"blk.0.attn.k\":{\"dtype\":\"F16\",\"shape\":[4,4],\"data_offsets\":[64,96]},"
         "\"output.norm\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[96,112]},"
         "\"cold.page.0\":{\"dtype\":\"U8\",\"shape\":[64],\"data_offsets\":[112,176]},"
+        "\"blk.0.expert0\":{\"dtype\":\"F32\",\"shape\":[48],\"data_offsets\":[176,368]},"
+        "\"blk.0.expert1\":{\"dtype\":\"F32\",\"shape\":[48],\"data_offsets\":[368,560]},"
+        "\"blk0.router\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[560,568]},"
         "\"__metadata__\":{\"format\":\"touka-fake-1\"}}";
     const size_t hdr_len = strlen(header);
     const uint64_t total = 8 + (uint64_t)hdr_len + FAKE_DATA_BYTES;

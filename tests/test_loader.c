@@ -50,7 +50,7 @@ static int test_open_fake_repo(void) {
     CHECK(ost == TOUKA_OK);
     CHECK(touka_repo_format_version(repo) == 1);
     CHECK(touka_repo_file_count(repo) == 1);
-    CHECK(touka_repo_tensor_count(repo) == 4);
+    CHECK(touka_repo_tensor_count(repo) == 7);
 
     const touka_repo_file_t *f = touka_repo_file_at(repo, 0);
     CHECK(f != nullptr);
@@ -91,8 +91,9 @@ static int test_open_fake_repo(void) {
     CHECK(cold->ndim == 1 && cold->shape[0] == 64);
 
     CHECK(touka_repo_find_tensor(repo, "nope") == nullptr);
-    CHECK(touka_repo_tensor_at(repo, 4) == nullptr);
+    CHECK(touka_repo_tensor_at(repo, 7) == nullptr);
     CHECK(touka_repo_tensor_at(repo, 3) != nullptr);
+    CHECK(touka_repo_tensor_at(repo, 4) != nullptr); // blk.0.expert0
 
     // data spot checks through the mapped file
     const unsigned char *base = (const unsigned char *)f->map_addr;
