@@ -72,6 +72,9 @@
 int8 DP4A GEMV **68.3 µs / 245.7 GB/s**，host int oracle 对拍 `mismatch=0`；
 同尺寸 fp32 GEMV 796.5 µs / 10.5 GFLOP/s（约 **11.6×** 加速）。
 fp16 HMMA GEMM 117.9 GFLOP/s；int8 IMMA GEMM 三组 `max_abs_err=0`。
+GQA-3 attention（S=4096，D=128，window=1024）单 pass 在线 softmax：
+slide 12.8 ms / global 50.9 ms，相比原 3-pass（553 ms / 2.21 s）约 43×，
+`max_abs_diff < 1e-7`（A3 容差 2e-4）。
 CUDA 5 算子 + VK 5 算子 A3 ladder 全 PASS。
 
 ### 5.2 位流布局（DRAFT-TBD，待官方仓库对拍）
