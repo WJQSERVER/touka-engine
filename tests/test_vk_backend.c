@@ -43,7 +43,7 @@ int main(void) {
     CHECK(ops->buf_alloc(0, 0) == nullptr);
 
     // operator stubs report UNSUPPORTED
-    CHECK(ops->trellis_gemv(nullptr, nullptr, nullptr, 0, 0, 0) == TOUKA_ERR_UNSUPPORTED);
+    CHECK(ops->trellis_gemv(nullptr, nullptr, nullptr, 0, 0, 0) == TOUKA_ERR_INVALID_ARG);
 
     // vram query: OK with a budget extension, UNSUPPORTED otherwise — both fine
     uint64_t vt = 0;
@@ -53,6 +53,49 @@ int main(void) {
 
     ops->buf_free(b);
     ops->pinned_free(pin);
+    // trellis_gemv: analytic known-answer when the embedded SPIR-V is present;
+    // UNSUPPORTED is acceptable when built without glslc
+    float w16[16];
+    float x4[4];
+    for (unsigned i = 0; i < 16; i++) {
+        w16[i] = 0.5f * (float)i;
+    }
+    x4[0] = 1.0f;
+    x4[1] = 1.0f;
+    x4[2] = 1.0f;
+    x4[3] = 1.0f;
+    touka_buf_t bw = ops->buf_alloc(sizeof(w16), TOUKA_BUF_USAGE_STORAGE);
+    touka_buf_t bx = ops->buf_alloc(sizeof(x4), TOUKA_BUF_USAGE_STORAGE);
+    touka_buf_t bo = ops->buf_alloc(sizeof(x4), TOUKA_BUF_USAGE_STORAGE);
+    CHECK(bw != nullptr && bx != nullptr && bo != nullptr);
+    if (bw != nullptr && bx != nullptr && bo != nullptr) {
+        void *pw = ops->pinned_alloc(sizeof(w16));
+        void *px = ops->pinned_alloc(sizeof(x4));
+        CHECK(pw != nullptr && px != nullptr);
+        if (pw != nullptr && px != nullptr) {
+            memcpy(pw, w16, sizeof(w16));
+            memcpy(px, x4, sizeof(x4));
+            CHECK(ops->h2d_async(bw, 0, pw, sizeof(w16), 0) == TOUKA_OK);
+            CHECK(ops->h2d_async(bx, 0, px, sizeof(x4), 0) == TOUKA_OK);
+            const touka_status_t gst = ops->trellis_gemv(bo, bw, bx, 4, 4, 0);
+            if (gst == TOUKA_ERR_UNSUPPORTED) {
+                printf("gemv: not built (no glslc) — transfer-only backend\n");
+            } else {
+                CHECK(gst == TOUKA_OK);
+                CHECK(ops->sync_stream(0) == TOUKA_OK);
+                float got[4] = {0, 0, 0, 0};
+                CHECK(ops->d2h_async(got, bo, 0, sizeof(got), 0) == TOUKA_OK);
+                // w16[i] = 0.5*i, x = [1,1,1,1] → row i sums 0.5*(4i+6): 3, 11, 19, 27
+                CHECK(got[0] == 3.0f && got[1] == 11.0f && got[2] == 19.0f && got[3] == 27.0f);
+            }
+            ops->buf_free(bw);
+            ops->buf_free(bx);
+            ops->buf_free(bo);
+            ops->pinned_free(pw);
+            ops->pinned_free(px);
+        }
+    }
+
     ops->shutdown();
 
     // idempotent shutdown + re-init cycle

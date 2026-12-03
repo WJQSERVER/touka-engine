@@ -2,6 +2,7 @@
 build*/
 out/
 install/
+src/backends/vk/generated/
 
 # Tooling
 compile_commands.json

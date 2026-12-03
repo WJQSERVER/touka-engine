@@ -53,6 +53,7 @@ static struct {
     VkQueue q_transfer;
     VkCommandPool pool_transfer;
     VkCommandBuffer cmd[TOUKA_VK_MAX_STREAMS]; // per-stream transfer cmd buffers
+    bool cmd_open[TOUKA_VK_MAX_STREAMS];       // batched-stream recording state
     // persistent per-stream staging buffers (grown as needed)
     touka_buf_t staging[TOUKA_VK_MAX_STREAMS];
     VkPhysicalDeviceMemoryProperties memprops;
@@ -75,6 +76,8 @@ static touka_status_t vk_err(const char *what, VkResult r) {
 
 static touka_buf_t vk_buf_alloc(size_t bytes, uint32_t usage_flags);
 static void vk_buf_free(touka_buf_t buf);
+static void gemv_teardown(void); // defined with the compute machinery (P3-2)
+static touka_status_t stream_flush(uint32_t stream);
 
 // ---- device & memory selection ------------------------------------------------------
 
@@ -237,7 +240,7 @@ static touka_status_t vk_init(int device_idx, uint64_t vram_budget_bytes) {
     const VkCommandPoolCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = g.family_transfer,
+        .queueFamilyIndex = g.family_compute, // compute owns all submits (P3-2+ adds cross-queue sync)
     };
     r = vkCreateCommandPool(g.device, &pci, nullptr, &g.pool_transfer);
     if (r != VK_SUCCESS) {
@@ -254,6 +257,7 @@ static touka_status_t vk_init(int device_idx, uint64_t vram_budget_bytes) {
         return vk_err("vkAllocateCommandBuffers", r);
     }
     memset(g.staging, 0, sizeof(g.staging));
+    memset(g.cmd_open, 0, sizeof(g.cmd_open));
     g.live_bufs = 0;
     g.inited = true;
     TOUKA_LOGI("vk backend initialized: %s (type=%u, transfer_fam=%u)", g.props.deviceName,
@@ -266,6 +270,10 @@ static void vk_shutdown(void) {
         return;
     }
     for (uint32_t s = 0; s < TOUKA_VK_MAX_STREAMS; s++) {
+        (void)stream_flush(s); // retire recorded work before teardown
+    }
+    (void)vkDeviceWaitIdle(g.device);
+    for (uint32_t s = 0; s < TOUKA_VK_MAX_STREAMS; s++) {
         if (g.staging[s] != nullptr) {
             vk_buf_free(g.staging[s]);
             g.staging[s] = nullptr;
@@ -275,6 +283,7 @@ static void vk_shutdown(void) {
         TOUKA_LOGW("vk backend shutdown with %zu live buffer(s)", g.live_bufs);
     }
     vkFreeCommandBuffers(g.device, g.pool_transfer, TOUKA_VK_MAX_STREAMS, g.cmd);
+    gemv_teardown();
     vkDestroyCommandPool(g.device, g.pool_transfer, nullptr);
     vkDestroyDevice(g.device, nullptr);
     vkDestroyInstance(g.instance, nullptr);
@@ -406,12 +415,63 @@ static touka_status_t buf_check(touka_buf_t buf, size_t off, size_t bytes) {
     return TOUKA_OK;
 }
 
-// Per-stream persistent staging (grown as needed).
+// Per-stream persistent staging (grown as needed). Batched-stream model:
+// records accumulate into the stream's command buffer; a flush (submit +
+// queue wait) happens at sync_stream(), before any host readback, and before
+// buffers referenced by recorded commands are freed.
+static touka_status_t stream_begin(uint32_t stream) {
+    if (g.cmd_open[stream]) {
+        return TOUKA_OK;
+    }
+    const VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    const VkResult r = vkBeginCommandBuffer(g.cmd[stream], &bi);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkBeginCommandBuffer", r);
+    }
+    g.cmd_open[stream] = true;
+    return TOUKA_OK;
+}
+
+static touka_status_t stream_flush(uint32_t stream) {
+    if (!g.cmd_open[stream]) {
+        return TOUKA_OK;
+    }
+    VkResult r = vkEndCommandBuffer(g.cmd[stream]);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkEndCommandBuffer", r);
+    }
+    const VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &g.cmd[stream],
+    };
+    // Everything goes through the compute queue so kernel writes and transfer
+    // copies stay ordered without cross-queue semaphores (P3-2+ may introduce
+    // dedicated transfer overlap with explicit sync).
+    r = vkQueueSubmit(g.q_compute, 1, &si, nullptr);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkQueueSubmit", r);
+    }
+    r = vkQueueWaitIdle(g.q_compute);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkQueueWaitIdle", r);
+    }
+    g.cmd_open[stream] = false; // pool has RESET_COMMAND_BUFFER_BIT
+    return TOUKA_OK;
+}
+
 static touka_status_t ensure_staging(uint32_t stream, size_t bytes) {
     if (g.staging[stream] != nullptr) {
         struct touka_buf_s *s = (struct touka_buf_s *)g.staging[stream];
         if (s->size >= bytes) {
             return TOUKA_OK;
+        }
+        touka_status_t st = stream_flush(stream); // old staging may be referenced
+        if (st != TOUKA_OK) {
+            return st;
         }
         vk_buf_free(g.staging[stream]);
         g.staging[stream] = nullptr;
@@ -423,30 +483,17 @@ static touka_status_t ensure_staging(uint32_t stream, size_t bytes) {
     return TOUKA_OK;
 }
 
-static touka_status_t submit_copy(uint32_t stream, VkBuffer src, VkBuffer dst, VkDeviceSize bytes) {
-    const VkCommandBufferBeginInfo bi = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    VkResult r = vkBeginCommandBuffer(g.cmd[stream], &bi);
-    if (r != VK_SUCCESS) {
-        return vk_err("vkBeginCommandBuffer", r);
+static touka_status_t record_copy(uint32_t stream, VkBuffer src, VkBuffer dst,
+                                  VkDeviceSize bytes) {
+    const touka_status_t st = stream_begin(stream);
+    if (st != TOUKA_OK) {
+        return st;
     }
     const VkBufferCopy region = {.srcOffset = TOUKA_VK_HDR_BYTES,
                                  .dstOffset = TOUKA_VK_HDR_BYTES,
                                  .size = bytes};
     vkCmdCopyBuffer(g.cmd[stream], src, dst, 1, &region);
-    r = vkEndCommandBuffer(g.cmd[stream]);
-    if (r != VK_SUCCESS) {
-        return vk_err("vkEndCommandBuffer", r);
-    }
-    const VkSubmitInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &g.cmd[stream],
-    };
-    r = vkQueueSubmit(g.q_transfer, 1, &si, nullptr);
-    return r != VK_SUCCESS ? vk_err("vkQueueSubmit", r) : TOUKA_OK;
+    return TOUKA_OK;
 }
 
 // ---- transfers ------------------------------------------------------------------------
@@ -477,8 +524,16 @@ static touka_status_t vk_h2d(touka_buf_t dst, size_t dst_off, const void *pinned
     if (st2 != TOUKA_OK) {
         return st2;
     }
+    // Staging-reuse hazard: earlier recorded staging reads must EXECUTE before
+    // this host memcpy overwrites the staging contents (proven on-device: the
+    // second upload corrupted the first's in-flight copy). The double-buffered
+    // async upload path is a later optimization.
+    touka_status_t fl = stream_flush(stream_id);
+    if (fl != TOUKA_OK) {
+        return fl;
+    }
     memcpy(buf_payload(g.staging[stream_id]), pinned_src, bytes);
-    return submit_copy(stream_id, ((struct touka_buf_s *)g.staging[stream_id])->buf, d->buf, bytes);
+    return record_copy(stream_id, ((struct touka_buf_s *)g.staging[stream_id])->buf, d->buf, bytes);
 }
 
 static touka_status_t vk_d2h(void *pinned_dst, touka_buf_t src, size_t src_off, size_t bytes,
@@ -507,18 +562,16 @@ static touka_status_t vk_d2h(void *pinned_dst, touka_buf_t src, size_t src_off, 
     if (st2 != TOUKA_OK) {
         return st2;
     }
-    touka_status_t r = submit_copy(stream_id, s->buf,
-                                   ((struct touka_buf_s *)g.staging[stream_id])->buf, bytes);
+    touka_status_t r =
+        record_copy(stream_id, s->buf, ((struct touka_buf_s *)g.staging[stream_id])->buf, bytes);
     if (r != TOUKA_OK) {
         return r;
     }
-    // Synchronous-under-the-hood D2H (documented skeleton divergence): the
-    // ladder contract requires data to be readable on return unless the caller
-    // syncs first; a true async D2H needs readback fencing and lands with the
-    // command-graph increment (P3-2+).
-    const VkResult wr = vkQueueWaitIdle(g.q_transfer);
-    if (wr != VK_SUCCESS) {
-        return vk_err("vkQueueWaitIdle", wr);
+    // Readback forces a stream flush (submit + wait) so the host copy below is
+    // safe; a deferred-readback mode lands with the command-graph increment.
+    r = stream_flush(stream_id);
+    if (r != TOUKA_OK) {
+        return r;
     }
     memcpy(pinned_dst, buf_payload(g.staging[stream_id]), bytes);
     return TOUKA_OK;
@@ -529,8 +582,7 @@ static touka_status_t vk_sync_stream(uint32_t stream_id) {
         set_err("sync: stream %u exceeds cap %u", stream_id, TOUKA_VK_MAX_STREAMS);
         return TOUKA_ERR_INVALID_ARG;
     }
-    const VkResult r = vkQueueWaitIdle(g.q_transfer);
-    return r != VK_SUCCESS ? vk_err("vkQueueWaitIdle", r) : TOUKA_OK;
+    return stream_flush(stream_id);
 }
 
 static const char *vk_last_error(void) {
@@ -620,13 +672,192 @@ static void vk_pinned_free(void *ptr) {
     vk_buf_free((touka_buf_t)hb);
 }
 
-// ---- operators (P3-2) --------------------------------------------------------------------
+// ---- compute kernels (P3-2) -----------------------------------------------------------
+//
+// SPIR-V modules are C23-#embed'ed at build time (glslc → .spv, charter §2.2):
+// the backend binary carries its shaders, zero external files at runtime.
 
-#define TOUKA_VK_NOT_IMPL(op_name)                                                                 \
-    do {                                                                                           \
-        set_err("%s: not implemented yet (SPIR-V kernels land in P3-2)", op_name);                 \
-        return TOUKA_ERR_UNSUPPORTED;                                                              \
-    } while (0)
+#if TOUKA_VK_HAS_GEMV_SHADER
+// Note: clang's quoted #embed resolves relative to the INCLUDING file only —
+// it does not search -I paths. The SPIR-V is therefore generated into
+// src/backends/vk/generated/ (gitignored) next to this source file.
+alignas(32) static const unsigned char spv_trellis_gemv[] = {
+#embed "generated/trellis_gemv.spv"
+};
+static_assert(sizeof(spv_trellis_gemv) > 64,
+              "embedded SPIR-V is empty — #embed did not resolve the shader file");
+
+static struct {
+    bool ready;
+    VkShaderModule module;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout pipeline_layout;
+    VkPipeline pipeline;
+    VkDescriptorPool desc_pool;
+} g_gemv;
+
+static void gemv_teardown(void) {
+    if (!g_gemv.ready) {
+        return;
+    }
+    vkDestroyDescriptorPool(g.device, g_gemv.desc_pool, nullptr);
+    vkDestroyPipeline(g.device, g_gemv.pipeline, nullptr);
+    vkDestroyPipelineLayout(g.device, g_gemv.pipeline_layout, nullptr);
+    vkDestroyDescriptorSetLayout(g.device, g_gemv.set_layout, nullptr);
+    vkDestroyShaderModule(g.device, g_gemv.module, nullptr);
+    memset(&g_gemv, 0, sizeof(g_gemv));
+}
+
+static touka_status_t gemv_pipeline_init(void) {    if (g_gemv.ready) {
+        return TOUKA_OK;
+    }
+    const VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(spv_trellis_gemv),
+        .pCode = (const uint32_t *)spv_trellis_gemv,
+    };
+    VkResult r = vkCreateShaderModule(g.device, &smci, nullptr, &g_gemv.module);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkCreateShaderModule(gemv)", r);
+    }
+    const VkDescriptorSetLayoutBinding bindings[3] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    const VkDescriptorSetLayoutCreateInfo slci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3,
+        .pBindings = bindings,
+    };
+    r = vkCreateDescriptorSetLayout(g.device, &slci, nullptr, &g_gemv.set_layout);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkCreateDescriptorSetLayout(gemv)", r);
+    }
+    const VkPushConstantRange pc_range = {
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .offset = 0,
+        .size = 2u * sizeof(uint32_t), // M, K
+    };
+    const VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &g_gemv.set_layout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pc_range,
+    };
+    r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g_gemv.pipeline_layout);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkCreatePipelineLayout(gemv)", r);
+    }
+    const VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .module = g_gemv.module,
+                  .pName = "main"},
+        .layout = g_gemv.pipeline_layout,
+    };
+    r = vkCreateComputePipelines(g.device, nullptr, 1, &cpci, nullptr, &g_gemv.pipeline);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkCreateComputePipelines(gemv)", r);
+    }
+    const VkDescriptorPoolSize pool_size = {
+        .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 3u * 64u,
+    };
+    const VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 64,
+        .poolSizeCount = 1,
+        .pPoolSizes = &pool_size,
+    };
+    r = vkCreateDescriptorPool(g.device, &dpci, nullptr, &g_gemv.desc_pool);
+    if (r != VK_SUCCESS) {
+        return vk_err("vkCreateDescriptorPool(gemv)", r);
+    }
+    g_gemv.ready = true;
+    return TOUKA_OK;
+}
+
+static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
+                                      uint32_t M, uint32_t K, uint32_t stream_id) {
+    if (stream_id >= TOUKA_VK_MAX_STREAMS) {
+        set_err("gemv: stream %u exceeds cap %u", stream_id, TOUKA_VK_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (M == 0 || K == 0) {
+        set_err("gemv: degenerate dims (M=%u K=%u)", M, K);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    touka_status_t st = buf_check(out, 0, (size_t)M * sizeof(float));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(w_packed, 0, (size_t)M * K * sizeof(float));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(x, 0, (size_t)K * sizeof(float));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = gemv_pipeline_init();
+    if (st != TOUKA_OK) {
+        return st;
+    }
+
+    VkDescriptorSet set = nullptr;
+    const VkDescriptorSetAllocateInfo dai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = g_gemv.desc_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &g_gemv.set_layout,
+    };
+    VkResult r = vkAllocateDescriptorSets(g.device, &dai, &set);
+    if (r == VK_ERROR_OUT_OF_POOL_MEMORY) { // recycle the whole pool
+        vkResetDescriptorPool(g.device, g_gemv.desc_pool, 0);
+        r = vkAllocateDescriptorSets(g.device, &dai, &set);
+    }
+    if (r != VK_SUCCESS) {
+        return vk_err("vkAllocateDescriptorSets(gemv)", r);
+    }
+    const VkDescriptorBufferInfo infos[3] = {
+        {((struct touka_buf_s *)out)->buf, TOUKA_VK_HDR_BYTES, (VkDeviceSize)M * sizeof(float)},
+        {((struct touka_buf_s *)w_packed)->buf, TOUKA_VK_HDR_BYTES,
+         (VkDeviceSize)M * K * sizeof(float)},
+        {((struct touka_buf_s *)x)->buf, TOUKA_VK_HDR_BYTES, (VkDeviceSize)K * sizeof(float)},
+    };
+    const VkWriteDescriptorSet writes[3] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &infos[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &infos[1]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &infos[2]},
+    };
+    vkUpdateDescriptorSets(g.device, 3, writes, 0, nullptr);
+
+    const uint32_t pc[2] = {M, K};
+    const touka_status_t bst = stream_begin(stream_id);
+    if (bst != TOUKA_OK) {
+        return bst;
+    }
+    vkCmdBindPipeline(g.cmd[stream_id], VK_PIPELINE_BIND_POINT_COMPUTE, g_gemv.pipeline);
+    vkCmdBindDescriptorSets(g.cmd[stream_id], VK_PIPELINE_BIND_POINT_COMPUTE,
+                            g_gemv.pipeline_layout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(g.cmd[stream_id], g_gemv.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       sizeof(pc), pc);
+    vkCmdDispatch(g.cmd[stream_id], (M + 255u) / 256u, 1, 1);
+    return TOUKA_OK; // execution retires at sync_stream / readback flush
+}
+#else // !TOUKA_VK_HAS_GEMV_SHADER
+
+static void gemv_teardown(void) {
+}
 
 static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
                                       uint32_t M, uint32_t K, uint32_t stream_id) {
@@ -636,8 +867,18 @@ static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, tou
     (void)M;
     (void)K;
     (void)stream_id;
-    TOUKA_VK_NOT_IMPL("trellis_gemv");
+    set_err("trellis_gemv: built without glslc (no embedded SPIR-V)");
+    return TOUKA_ERR_UNSUPPORTED;
 }
+#endif // TOUKA_VK_HAS_GEMV_SHADER
+
+// ---- remaining operators (P3-2 follow-ups) ---------------------------------------------
+
+#define TOUKA_VK_NOT_IMPL(op_name)                                                                 \
+    do {                                                                                           \
+        set_err("%s: not implemented yet (SPIR-V kernels land in P3-2)", op_name);                 \
+        return TOUKA_ERR_UNSUPPORTED;                                                              \
+    } while (0)
 
 static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
                                            const touka_buf_t *expert_ptrs,

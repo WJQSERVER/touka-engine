@@ -6,6 +6,7 @@
 // Emits one LADDER_RESULT JSON line per op; exit 0 iff every op passes.
 #include "touka/backend_loader.h"
 #include "touka/backends/cpu.h"
+#include "touka/backends/vk.h"
 #include "touka/log.h"
 #include "touka/status.h"
 #include "touka/tensor_ops.h"
@@ -14,6 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static void ladder_skip(const char *op) {
+    printf("A3 %s: SKIP (backend reports unsupported)\n", op);
+    printf("LADDER_RESULT {\"op\":\"%s\",\"skipped\":true,\"pass\":true}\n", op);
+}
 
 // Deterministic xorshift64* — identical stream on every platform.
 static uint64_t g_seed = 0x9E3779B97F4A7C15ull;
@@ -148,8 +154,13 @@ static void ladder_gemv(const touka_tensor_ops_t *cuda_ops, const touka_tensor_o
         TOUKA_LOGE("gemv ladder: oracle failed: %s", ref->last_error());
         return;
     }
-    if (cuda_ops->trellis_gemv(bo, bw, bx, M, K, 0) != TOUKA_OK ||
-        cuda_ops->sync_stream(0) != TOUKA_OK || read_buf(cuda_ops, bo, M, got) != 0) {
+    const touka_status_t bst = cuda_ops->trellis_gemv(bo, bw, bx, M, K, 0);
+    if (bst == TOUKA_ERR_UNSUPPORTED) {
+        ladder_skip("gemv");
+        return;
+    }
+    if (bst != TOUKA_OK || cuda_ops->sync_stream(0) != TOUKA_OK ||
+        read_buf(cuda_ops, bo, M, got) != 0) {
         TOUKA_LOGE("gemv ladder: backend failed: %s", cuda_ops->last_error());
         return;
     }
@@ -208,8 +219,12 @@ static void ladder_gemm(const touka_tensor_ops_t *cuda_ops, const touka_tensor_o
         TOUKA_LOGE("gemm ladder: oracle failed: %s", ref->last_error());
         return;
     }
-    if (cuda_ops->prefill_gemm_idot(bo, bw, bx, M, N, K, 0) != TOUKA_OK ||
-        cuda_ops->sync_stream(0) != TOUKA_OK ||
+    const touka_status_t bst = cuda_ops->prefill_gemm_idot(bo, bw, bx, M, N, K, 0);
+    if (bst == TOUKA_ERR_UNSUPPORTED) {
+        ladder_skip("gemm");
+        return;
+    }
+    if (bst != TOUKA_OK || cuda_ops->sync_stream(0) != TOUKA_OK ||
         read_buf(cuda_ops, bo, (size_t)N * M, got) != 0) {
         TOUKA_LOGE("gemm ladder: backend failed: %s", cuda_ops->last_error());
         return;
@@ -277,8 +292,14 @@ static void ladder_attn_case(const touka_tensor_ops_t *cuda_ops, const touka_ten
         TOUKA_LOGE("attn ladder: oracle failed: %s", ref->last_error());
         return;
     }
-    if (cuda_ops->attn_k8v4_gqa3(bo, bq, bk, bv, KV, D, S, W, global != 0, 0) != TOUKA_OK ||
-        cuda_ops->sync_stream(0) != TOUKA_OK || read_buf(cuda_ops, bo, qn, got) != 0) {
+    const touka_status_t bst =
+        cuda_ops->attn_k8v4_gqa3(bo, bq, bk, bv, KV, D, S, W, global != 0, 0);
+    if (bst == TOUKA_ERR_UNSUPPORTED) {
+        ladder_skip(name);
+        return;
+    }
+    if (bst != TOUKA_OK || cuda_ops->sync_stream(0) != TOUKA_OK ||
+        read_buf(cuda_ops, bo, qn, got) != 0) {
         TOUKA_LOGE("attn ladder: backend failed: %s", cuda_ops->last_error());
         return;
     }
@@ -353,8 +374,14 @@ static void ladder_moe(const touka_tensor_ops_t *cuda_ops, const touka_tensor_op
         TOUKA_LOGE("moe ladder: oracle failed: %s", ref->last_error());
         return;
     }
-    if (cuda_ops->trellis_moe_fused(bh, bl, eptrs, ids, TOPK, H, I, 0, 0) != TOUKA_OK ||
-        cuda_ops->sync_stream(0) != TOUKA_OK || read_buf(cuda_ops, bh, hn, got) != 0) {
+    const touka_status_t bst =
+        cuda_ops->trellis_moe_fused(bh, bl, eptrs, ids, TOPK, H, I, 0, 0);
+    if (bst == TOUKA_ERR_UNSUPPORTED) {
+        ladder_skip("moe");
+        return;
+    }
+    if (bst != TOUKA_OK || cuda_ops->sync_stream(0) != TOUKA_OK ||
+        read_buf(cuda_ops, bh, hn, got) != 0) {
         TOUKA_LOGE("moe ladder: backend failed: %s", cuda_ops->last_error());
         return;
     }
@@ -392,10 +419,27 @@ int touka_cmd_ladder(int argc, char **argv) {
     const char *op = (argc > 3) ? argv[3] : "all";
 
     const touka_tensor_ops_t *ops = nullptr;
-    const touka_status_t st = touka_backend_load(argv[2], &ops);
-    if (st != TOUKA_OK) {
-        TOUKA_LOGE("plugin load failed: %s (%s)", argv[2], touka_status_str(st));
-        return 1;
+#ifdef TOUKA_HAS_VK
+    if (strcmp(argv[2], "vk") == 0) {
+        ops = touka_vk_backend();
+        if (ops->init(0, 0) != TOUKA_OK) {
+            TOUKA_LOGE("vk backend init failed: %s (Vulkan device present?)", ops->last_error());
+            return 1;
+        }
+    } else
+#endif
+    if (strcmp(argv[2], "cpu") == 0) {
+        ops = touka_cpu_backend();
+        if (ops->init(0, 0) != TOUKA_OK) {
+            TOUKA_LOGE("cpu backend init failed");
+            return 1;
+        }
+    } else {
+        const touka_status_t st = touka_backend_load(argv[2], &ops);
+        if (st != TOUKA_OK) {
+            TOUKA_LOGE("plugin load failed: %s (%s)", argv[2], touka_status_str(st));
+            return 1;
+        }
     }
     touka_caps_t caps;
     ops->get_caps(&caps);

@@ -39,9 +39,29 @@ option(TOUKA_BUILD_VK "Build the built-in Vulkan backend (needs the Vulkan SDK)"
 if(TOUKA_BUILD_VK AND NOT TOUKA_PLUGIN_ONLY)
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)
+        # SPIR-V: glslc → .spv into the build tree, then C23 #embed into the
+        # backend (charter §2.2 — single-binary, zero external shader files).
+        find_program(GLSLC_EXECUTABLE glslc)
+        set(TOUKA_VK_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/backends/vk/generated)
+        file(MAKE_DIRECTORY ${TOUKA_VK_GEN_DIR})
+        add_custom_command(
+            OUTPUT ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv
+            COMMAND ${GLSLC_EXECUTABLE} --target-spv=spv1.5
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/trellis_gemv.comp
+                    -o ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/trellis_gemv.comp
+            COMMENT "glslc: trellis_gemv.comp -> generated/trellis_gemv.spv")
+        add_custom_target(vk_shaders DEPENDS ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv)
+
         add_library(touka_vk STATIC backends/vk/vk_backend.c)
-        target_include_directories(touka_vk PUBLIC ${TOUKA_INCLUDE_DIR})
+        add_dependencies(touka_vk vk_shaders)
+        target_include_directories(touka_vk PUBLIC ${TOUKA_INCLUDE_DIR} PRIVATE ${TOUKA_VK_GEN_DIR})
         target_link_libraries(touka_vk PUBLIC touka_pal touka_util Vulkan::Vulkan)
+        if(GLSLC_EXECUTABLE)
+            target_compile_definitions(touka_vk PRIVATE TOUKA_VK_HAS_GEMV_SHADER=1)
+        else()
+            message(STATUS "glslc not found — vk compute kernels disabled (transfer-only backend)")
+        endif()
     else()
         message(STATUS "Vulkan SDK not found — touka_vk disabled (TOUKA_BUILD_VK=ON ignored)")
     endif()
@@ -59,3 +79,7 @@ target_link_libraries(touka_runtime PUBLIC touka_pal touka_util)
 
 add_executable(touka app/main.c app/cmd_ladder.c)
 target_link_libraries(touka PRIVATE touka_runtime touka_loader touka_util touka_pal touka_backend_cpu)
+if(TARGET touka_vk)
+    target_link_libraries(touka PRIVATE touka_vk)
+    target_compile_definitions(touka PRIVATE TOUKA_HAS_VK=1)
+endif()
