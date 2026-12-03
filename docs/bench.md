@@ -21,10 +21,14 @@ colab run --gpu T4 --session touka-t4 --timeout 600 colab/gemv_debug.py
 
 | 算子 | 几何 | 基线 | 优化后 | 加速比 | 正确性 |
 |---|---|---|---|---|---|
-| fp32 GEMV | M=K=4096 | 796.5 µs / 10.5 GFLOP/s | — | — | A3 `max_abs_diff=6.7e-06` |
-| **INT8 DP4A GEMV** | M=K=4096 | fp32 796.5 µs | **68.3 µs / 245.7 GB/s** | **11.6×** | `mismatches=0`（host int oracle 逐位） |
-| fp16 HMMA GEMM | 128×32×1024 | — | 569.2 µs / **117.9 GFLOP/s** | 2.4× vs fp32 | A3 PASS |
-| INT8 IMMA GEMM | 3 组形状 | — | — | — | 三组 `max_abs_err=0 mismatch=0` |
+| fp32 GEMV（vtable 旧路径） | M=K=4096 | 796.5 µs / 10.5 GFLOP/s | — | — | A3 `max_abs_diff=6.7e-06` |
+| **INT8 DP4A GEMV**（packed 头，vtable） | M=K=4096 | fp32 796.5 µs | **68.3 µs / 245.7 GB/s** | **11.6×** | `mismatches=0`（host int oracle 逐位） |
+| fp16 HMMA GEMM（vtable fp32 路径） | 512×16×4096 | — | 567.6 µs / 118.2 GFLOP/s | — | A3 PASS |
+| **INT8 IMMA GEMM**（packed 头，vtable） | 512×16×4096 | — | int8 路径，流量 /4 | — | `max_abs=4.8e-07`（量化语义 oracle） |
+| prefill GEMM 真实几何（fp32 路径） | 1024×512×4096 | — | 2156 µs / 1991.9 GFLOP/s（3.1% 峰值） | — | A3 PASS |
+
+注：packed int8 的参考是**量化语义**（per-row 权重 scale × per-token 激活 scale，反量化后对拍），
+量化本身的偏差单独报告，不判 FAIL。
 
 ## 3. Attention（GQA-3，D=128）
 
@@ -54,6 +58,19 @@ P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known
 | **+ splits 调优（512 tok/片，上限 256 片）** | **2.02 ms** | **10.92 ms** | **98.4 GB/s** |
 
 \* 小 S 时 split 数不足导致并行度下降（后续把 split 下限改为 512 tokens/片、上限 256 片修正）。
+
+## 4b. K8V4 量化分页 attention（T2-1，DRAFT v2 位流）
+
+| 几何 | 耗时 | 有效带宽（int8 K + int4 V 流量） | pack_err | quant_delta |
+|---|---|---|---|---|
+| S=4096, KV=8, D=128, P=16 | **338 µs** | 18.6 GB/s | 1.01e-05（tol 2e-3）PASS | 0.049 |
+| S=131072（128K） | **14.63 ms** | 13.8 GB/s | 3.74e-04（tol 2e-3）PASS | 0.048 |
+
+- **容量（charter 128K 的硬前提）**：fp32 每层 1.000 GiB → K8V4 每层 **0.188 GiB**（×5.3）；
+  32 层 = **6.0 GiB**，装进 16 GB T4（权重 ~9.5 GB，预算 ~6.5 GiB）。
+- pack_err 对拍**反量化 oracle**（隔离打包/解包与注意力代数的正确性）；
+  quant_delta 是量化本身对 fp32 的偏差（~5%，int4 V 的固有粒度），单列不判 FAIL。
+- 带宽数字低是因为按**解包前的物理流量**计（1.5 B/元素）；等价 fp32 语义流量约为 ×5.3。
 
 ## 5. MoE / QKV
 
