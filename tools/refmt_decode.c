@@ -30,7 +30,8 @@
 #define PACK_HDR_BYTES 64u
 
 typedef struct {
-    char name[128];
+    char name[128];   // meta key, e.g. self_attn.q_proj.linear
+    char tensor[192]; // safetensors stem, e.g. self_attn_q_proj_linear
     int fmt_id;   // 1..8 per manifest fmt_ids (0 = unknown)
     char fmt[16]; // "ht1".."ht3", "rtr1".."rtr4", "lm8", "lm6", "nvfp4"
     uint32_t m;
@@ -306,8 +307,13 @@ static void decode_lm(const unsigned char *codes, const float *scales, uint32_t 
 }
 
 static int fmt_kbits(const char *fmt) {
-    if (strncmp(fmt, "lm", 2) == 0) {
-        return atoi(fmt + 2);
+    // lm8/lm6: direct signed k-bit values (U8 stream)
+    // rtr4/rtr3/rtr2, ht3/ht2/ht1: k-bit level indices (U32 stream)
+    if (strncmp(fmt, "lm", 2) == 0 || strncmp(fmt, "rtr", 3) == 0 ||
+        strncmp(fmt, "ht", 2) == 0) {
+        const char *digits = fmt;
+        while (*digits && !(*digits >= '0' && *digits <= '9')) digits++;
+        return *digits ? atoi(digits) : -1;
     }
     return -1;
 }
@@ -411,50 +417,112 @@ int main(int argc, char **argv) {
     st_file_t st;
     st_load(&st, st_path);
 
-    // parse the layer's linears list
-    lin_meta_t lins[64];
+    // Parse the linears list. layer_XX_meta.json is a small flat JSON object:
+    //   {"layer":N,"linears":{"<name>":{"fmt":..,"m":..,"n":..,"k":..,
+    //     "K":..,"g":..,"hash_mult":..,"out_rot":..,"safe":"<tensor stem>"},
+    //     ...}, "experts":{...}}
+    // A brace-matching walk over the "linears" object is far more reliable than
+    // scanning for individual keys (the earlier version silently dropped
+    // linears whose key order differed).
     uint32_t nlins = 0;
-    const char *p = meta;
-    while ((p = strstr(p, "\"safe\"")) != nullptr && nlins < 64u) {
-        // walk back to the enclosing object start to find "fmt"
-        const char *obj = p;
-        // find the last '{' before p
-        while (obj > meta && *obj != '{') obj--;
-        lin_meta_t *L = &lins[nlins];
-        memset(L, 0, sizeof(*L));
-        char safe[128];
-        if (json_str_at(obj, "safe", safe, sizeof(safe))) {
-            snprintf(L->name, sizeof(L->name), "%s", safe);
-        }
-        char fmt[16];
-        if (!json_str_at(obj, "fmt", fmt, sizeof(fmt))) {
-            p += 6;
-            continue;
-        }
-        snprintf(L->fmt, sizeof(L->fmt), "%s", fmt);
-        uint64_t v = 0;
-        json_uint_at(obj, "m", &v); L->m = (uint32_t)v;
-        json_uint_at(obj, "n", &v); L->n = (uint32_t)v;
-        json_uint_at(obj, "k", &v); L->k = (uint32_t)v;
-        json_uint_at(obj, "g", &v); L->g = (uint32_t)v;
-        json_uint_at(obj, "K", &v); L->K = (uint32_t)v;
-        json_uint_at(obj, "hash_mult", &v); L->hash_mult = v;
-        L->out_rot = 0;
-        nlins++;
-        p += 6;
+    const char *lins = strstr(meta, "\"linears\"");
+    if (lins == nullptr) {
+        die("meta.json has no \"linears\"");
     }
-
+    const char *obj = strchr(lins, '{');
+    if (obj == nullptr) {
+        die("linears is not an object");
+    }
+    lin_meta_t lins_arr[64];
+    {
+        const char *p = obj + 1;
+        int depth = 1;
+        const char *ent_start = p;
+        uint32_t n = 0;
+        while (*p && n < 64u) {
+            if (*p == '{') {
+                depth++;
+            } else if (*p == '}') {
+                depth--;
+                if (depth == 0) {
+                    break;
+                }
+            } else if (*p == ',' && depth == 1) {
+                // one top-level entry: ent_start .. p
+                size_t len = (size_t)(p - ent_start);
+                char *ent = xmalloc(len + 1);
+                memcpy(ent, ent_start, len);
+                ent[len] = 0;
+                lin_meta_t *L = &lins_arr[n];
+                memset(L, 0, sizeof(*L));
+                // entry: "<name>":{...}
+                const char *q = strchr(ent, '"');
+                const char *qe = q ? strchr(q + 1, '"') : nullptr;
+                const char *body = qe ? strchr(qe + 1, '{') : nullptr;
+                if (q && qe && body) {
+                    const size_t nlen = (size_t)(qe - q - 1);
+                    if (nlen < sizeof(L->name)) {
+                        memcpy(L->name, q + 1, nlen);
+                        L->name[nlen] = 0;
+                    }
+                }
+                char fmt[16] = "";
+                char safe[128] = "";
+                uint64_t v = 0;
+                if (body) {
+                    if (json_str_at(body, "fmt", fmt, sizeof(fmt))) {
+                        snprintf(L->fmt, sizeof(L->fmt), "%s", fmt);
+                    }
+                    if (json_str_at(body, "safe", safe, sizeof(safe)) && safe[0]) {
+                        // safetensors keys carry a "lin_" prefix that the meta's
+                        // "safe" field omits (verified against the real header:
+                        // safe=self_attn_q_proj_linear -> lin_self_attn_q_proj_linear)
+                        snprintf(L->tensor, sizeof(L->tensor), "lin_%s", safe);
+                    } else {
+                        // fall back to the entry name with dots -> underscores
+                        char tmp[192];
+                        size_t tl = strlen(L->name);
+                        if (tl >= sizeof(tmp)) tl = sizeof(tmp) - 1;
+                        memcpy(tmp, L->name, tl);
+                        tmp[tl] = 0;
+                        for (char *c = tmp; *c; c++) {
+                            if (*c == '.') *c = '_';
+                        }
+                        memcpy(L->tensor, tmp, tl + 1);
+                    }
+                    json_uint_at(body, "m", &v); L->m = (uint32_t)v;
+                    json_uint_at(body, "n", &v); L->n = (uint32_t)v;
+                    json_uint_at(body, "k", &v); L->k = (uint32_t)v;
+                    json_uint_at(body, "K", &v); L->K = (uint32_t)v;
+                    json_uint_at(body, "g", &v); L->g = (uint32_t)v;
+                    json_uint_at(body, "hash_mult", &v); L->hash_mult = v;
+                    L->out_rot = strstr(body, "\"out_rot\": true") != nullptr ||
+                                 strstr(body, "\"out_rot\":true") != nullptr;
+                }
+                if (L->fmt[0] && L->m != 0 && L->n != 0) {
+                    n++;
+                }
+                free(ent);
+                ent_start = p + 1;
+            }
+            p++;
+        }
+        nlins = n;
+        for (uint32_t i = 0; i < n; i++) {
+            lins_arr[i].fmt_id = 0;
+        }
+    }
     if (nlins == 0) {
         die("no linears found in meta");
     }
 
     unsigned supported = 0, draft = 0;
     for (uint32_t i = 0; i < nlins; i++) {
-        const lin_meta_t *L = &lins[i];
+        const lin_meta_t *L = &lins_arr[i];
         const int kb = fmt_kbits(L->fmt);
-        char codes_name[192], scales_name[192];
-        snprintf(codes_name, sizeof(codes_name), "%s_codes", L->name);
-        snprintf(scales_name, sizeof(scales_name), "%s_scales", L->name);
+        char codes_name[256], scales_name[256];
+        snprintf(codes_name, sizeof(codes_name), "%s_codes", L->tensor);
+        snprintf(scales_name, sizeof(scales_name), "%s_scales", L->tensor);
         (void)codes_name;
 
         if (kb > 0) {
@@ -478,12 +546,12 @@ int main(int argc, char **argv) {
                 continue;
             }
             // optional levels table (rtr*/ht*): <name>_levels
-            char lv_name[192];
-            snprintf(lv_name, sizeof(lv_name), "%s_levels", L->name);
+            char lv_name[256];
+            snprintf(lv_name, sizeof(lv_name), "%s_levels", L->tensor);
             const int have_levels = st_tensor2(&st, lv_name, &lv);
-            char sin_name[192], sout_name[192];
-            snprintf(sin_name, sizeof(sin_name), "%s_signs_in", L->name);
-            snprintf(sout_name, sizeof(sout_name), "%s_signs_out", L->name);
+            char sin_name[256], sout_name[256];
+            snprintf(sin_name, sizeof(sin_name), "%s_signs_in", L->tensor);
+            snprintf(sout_name, sizeof(sout_name), "%s_signs_out", L->tensor);
             const int have_sin = st_tensor2(&st, sin_name, &sin);
             const int have_sout = st_tensor2(&st, sout_name, &sout);
             const float *lvp = have_levels ? (const float *)lv.data : nullptr;
@@ -528,8 +596,8 @@ int main(int argc, char **argv) {
                         q[(size_t)r * L->n + c] = (int8_t)v;
                     }
                 }
-                char outn[256];
-                snprintf(outn, sizeof(outn), "%s/%s.packed", i8_out, L->name);
+                char outn[320];
+                snprintf(outn, sizeof(outn), "%s/%s.packed", i8_out, L->tensor);
                 // i8_out is a directory prefix here
                 FILE *of = fopen(outn, "wb");
                 if (of == nullptr) {
