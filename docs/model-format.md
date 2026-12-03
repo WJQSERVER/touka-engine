@@ -208,9 +208,75 @@ offset 32..63: reserved
 且 `head_packed` 显示 **b0..b7 八级码本**（levels 256/256/256/64/64/...，`b7_codes: [68986, 144]`），
 与我们单级 `TOUKA_TRELLIS_CODEBOOK = 4096` 假设不同。**dequant kernel 需按此重设计。**
 
-### 9.4 待第二轮探查确认
+### 9.4 第二轮探查结果（config/manifest/split/layer_meta 全部到手，2026-12-04）
 
-- config.json：真实 head 数、head_dim、滑窗/全局层分布
-- manifest.json / split.json schema
-- layer_XX_meta.json 内容（每层几何）
-- cold.bin 页表布局（§4 DRAFT-TBD 的答案）
+#### config.json —— 架构定论
+
+| 项 | 官方值 | 对我们计划的影响 |
+|---|---|---|
+| 架构 | `Inkling2LoopForConditionalGeneration`（`inkling2_loop`） | 多模态（vision + MTP），我们只做 text_config 部分 |
+| **model_max_length** | **1,048,576（1M）** | charter 的 128K 是保守目标，格式本身支持 1M |
+| hidden_size / layers | **2304 / 24 层** | 所有几何重校 |
+| **attention heads** | **24 query / 8 KV**，head_dim=128 | **KV=8 确认**——我们的测试几何恰好是对的！ |
+| **attention 类型** | `d_rel=16, rel_extent=1024, sconv_kernel_size=4` + `local_layer_ids`（20/24 层局部）| **混合架构**：20 层是**短卷积/相对位置线性注意力**（rel_extent=1024 即滑窗 1024），4 层（5,11,17,23）是全局 softmax attention |
+| sliding_window_size | 1024 | 与我们 ladder 的 W=1024 一致 |
+| **MoE** | **128 路由专家 / top-8 / 0 共享**，intermediate=1152 | 我们 ladder 的 E=8/top-2 是缩样；真实是 128/8 |
+| loop_config | core 6..18，**num_passes=3**（12 层循环 3 次） | "48 遍层计算"的出处：24 层中 12 层 × 3 pass |
+| quantization_config | **modelopt NVFP4** | 官方头声明 NVFP4，但 manifest 显示实际是混合 fmt（见下） |
+
+#### manifest.json —— 量化格式定论（`inkling2-packed-v1-sqyfr`）
+
+**8 种格式 ID 混合使用**：`ht1/ht2/ht3`（哈希表码本）、`rtr1..rtr4`（rotational trellis）、`nvfp4`。
+每层每个投影独立选 fmt（layer_00_meta.json 证实）：
+
+```
+q_proj:   rtr4 (K=4096, k=4)     o_proj.linear: rtr4
+k_proj:   ht3 (K=1024, k=3, g=2, hash_mult=2654435761)
+v_proj:   lm6 (k=6, out_rot)     rel_pos_bias: lm8/rtr4
+```
+
+LUT 尺寸：ht2→[512,4]、ht3→[1024,2]、rtr*→[4096]、nvfp4_e2m1→[16]、nvfp4_e4m3→[256]。
+**packed_text = 8.85 GB**（不是仓库名里的 5.6 GB——那是未 pack 的原始量化）。
+
+#### split.json —— 冷热分页定论（§4 DRAFT-TBD 的答案）
+
+```
+static_budget_bytes: 2,600,000,000   ← 热专家预算 2.6 GB
+kept_experts: 1059 (2.598 GB)  /  cold_experts: 2013 (5.353 GB)
+page: 16384                          ← 与 TOUKA_COLD_PAGE_ALIGN 一致 ✅
+embed: embed_int8.bin (200058 × 2304, scales_offset=460933632)
+```
+
+每层 `cold_file` + 专家表：`kept: true` 的进 packed.safetensors（`loc` 索引），
+`kept: false` 的进 cold.bin（`off/len` 字节区间 + gu/dn 的 codes/scales 计数）。
+**这就是我们 pager 要实现的精确布局。**
+
+#### l18 —— L18 混合记忆定论
+
+```
+pkm:  sub_k=1024, n_heads=4, key_dim=64, top_k=16, emb_dim=256, num_rows=1,048,576
+tree: rank=16, route_dim=64, 2 棵树 (4545/333 节点, max_depth=20)
+```
+
+**PKM 是 4×1024 sub-keys → 1M 行检索表**（我们"1M-slot"假设对，之前从 safetensors
+shape 误读为 4×1024 总量）；tree rank=16 与 vtable 注释一致 ✅。
+
+#### head_meta.json —— 输出头八级码本
+
+`kb0..kb7`：lm8(1024行) → lm8(3072) → lm8(4096) → lm6(8192) → lm6(16384) →
+rtr4(32768) → rtr3(65536) → rtr2(68986)，**分级存储**（小行数高精度、大行数低精度）。
+
+### 9.5 修正后的容量账（128K，KV=8，D=128，24 层）
+
+| 项 | 计算 | 大小 |
+|---|---|---|
+| 全局 attention 层 KV（4 层：5,11,17,23） | 128K × 8 × 128 × 4B × 2 × 4 层 | **4.0 GiB**（fp32）/ 2.0 GiB（fp16） |
+| 线性注意力层状态（20 层，O(1)） | rel_extent=1024 的固定窗口 + sconv | **~常数**（每层 ~1024×2304×2B ≈ 4.5 MiB，20 层 ≈ 90 MiB） |
+| **KV 合计（fp16 全局层）** | | **~2.1 GiB** |
+| 权重（packed_text） | manifest | 8.85 GB |
+| 冷专家（Host Arena 分页） | split.json | 5.35 GB（磁盘，不占显存） |
+
+**你原计划的 1.50 GB 与此对上了**：20/24 层是线性注意力（O(1) 状态），
+只有 4 个全局层需要 O(S) KV cache —— **1M 上下文也只需 ~16 GiB fp16 KV**。
+128K 下 fp16 全局层 KV = 2.0 GiB + 线性层 90 MiB ≈ **2.1 GiB**，
+K8V4 量化后 ≈ **0.79 GiB** —— 比原计划（1.50 GB）还小，因为原计划按全层 KV cache 估。
