@@ -186,9 +186,9 @@ constexpr int IMMA_BK = 32;
 
 __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
                                  unsigned M, unsigned N, unsigned K) {
-    __shared__ alignas(32) signed char sA[IMMA_BK][IMMA_BM + 16];
-    __shared__ alignas(32) signed char sB[IMMA_BK][IMMA_BN + 16];
-    __shared__ alignas(32) int32_t sC[IMMA_BM][IMMA_BN + 16];
+    __shared__ alignas(32) signed char sA[IMMA_BM][64]; // row-major A tile [m][k], ldm=64 (32B rows)
+    __shared__ alignas(32) signed char sB[IMMA_BK][64];  // row-major B tile [k][n], ldm=64 (32B rows)
+    __shared__ alignas(32) int32_t sC[IMMA_BM][IMMA_BN + 8];
 
     const unsigned block_m = blockIdx.x * IMMA_BM;
     const unsigned block_n = blockIdx.y * IMMA_BN;
@@ -208,7 +208,7 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
             const unsigned c = idx % IMMA_BK;
             const unsigned gm = block_m + r;
             const unsigned gk = k0 + c;
-            sA[c][r] = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
+            sA[r][c] = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
         }
         for (unsigned idx = threadIdx.x; idx < IMMA_BN * IMMA_BK; idx += blockDim.x) {
             const unsigned r = idx / IMMA_BK;
@@ -220,12 +220,12 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
         __syncthreads();
 
         for (unsigned k16 = 0; k16 < IMMA_BK; k16 += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::col_major> fa;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> fa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
-            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 16);
+            wmma::load_matrix_sync(fa, &sA[wm][k16], 64);
 #pragma unroll
             for (int jj = 0; jj < 2; jj++) {
-                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 16);
+                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], 64);
                 wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
             }
         }
