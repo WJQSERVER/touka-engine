@@ -521,6 +521,68 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
     }
 }
 
+// ---- 128K paged GQA-3 attention -------------------------------------------------
+// K/V caches are stored as fixed-size pages (P tokens per page) per kv head;
+// a per-head block table maps logical pages to physical pages. This is the
+// anti-swap / paged-KV decode path (ABI v1 stays frozen: plugin-private export).
+// One thread per query head; online softmax in one pass, D accumulators in
+// dynamic shared memory. Token order is logical ascending (oracle order).
+__global__ void k_attn_paged(float *out, const float *q, const float *kp, const float *vp,
+                             const int32_t *block_table, unsigned KV, unsigned D, unsigned S,
+                             unsigned P, unsigned max_pages, unsigned start) {
+    extern __shared__ float shared_acc[];
+    const unsigned hq = KV * 3u;
+    const unsigned h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hq) {
+        return;
+    }
+    const unsigned kvh = h / 3u;
+    const float *qh = q + static_cast<size_t>(h) * D;
+    const float scale = rsqrtf(static_cast<float>(D));
+    float *acc = shared_acc + static_cast<size_t>(h) * D;
+    for (unsigned j = 0; j < D; ++j) {
+        acc[j] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (unsigned t = start; t < S; ++t) {
+        const unsigned pg = t / P;
+        const unsigned off = t - pg * P;
+        const int32_t phys_i = block_table[static_cast<size_t>(kvh) * max_pages + pg];
+        if (phys_i < 0) {
+            continue; // unmapped page (anti-swap eviction)
+        }
+        const size_t base = (static_cast<size_t>(kvh) * max_pages +
+                             static_cast<size_t>(phys_i)) * P * D +
+                            static_cast<size_t>(off) * D;
+        const float *kt = kp + base;
+        const float *vt = vp + base;
+        float s = 0.0f;
+        for (unsigned j = 0; j < D; ++j) {
+            s += qh[j] * kt[j];
+        }
+        s *= scale;
+        if (s > m) {
+            const float r = __expf(m - s);
+            l *= r;
+            for (unsigned j = 0; j < D; ++j) {
+                acc[j] *= r;
+            }
+            m = s;
+        }
+        const float p = __expf(s - m);
+        l += p;
+        for (unsigned j = 0; j < D; ++j) {
+            acc[j] += p * vt[j];
+        }
+    }
+    const float inv = 1.0f / l;
+    float *oh = out + static_cast<size_t>(h) * D;
+    for (unsigned j = 0; j < D; ++j) {
+        oh[j] = acc[j] * inv;
+    }
+}
+
 // ---- fp32 fused-MoE kernels: router softmax (single thread) + one block per
 // active expert with a single worker thread performing the oracle-serial
 // FFN (act[] lives in dynamic shared memory). Weighted accumulation into a
@@ -1220,6 +1282,27 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_qkv_fused_dev(
         k_qkv_gemv<<<(kn + 255u) / 256u, 256, 0, g_streams[0]>>>(dWk, dHidden, dK, kn, H);
         k_qkv_gemv<<<(kn + 255u) / 256u, 256, 0, g_streams[0]>>>(dWv, dHidden, dV, kn, H);
     }
+    return (int)cudaGetLastError();
+}
+
+// Standalone paged attention entry (device pointers — validation/bench path).
+// K/V page pools: [KV * pages * P * D] fp32; block table: [KV * pages] int32.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
+    const float *dQ, const float *dKPages, const float *dVPages, const int32_t *dBlockTable,
+    float *dOut, uint32_t KV, uint32_t D, uint32_t S, uint32_t P, uint32_t pages,
+    uint32_t start) {
+    if (dQ == nullptr || dKPages == nullptr || dVPages == nullptr || dBlockTable == nullptr ||
+        dOut == nullptr || KV == 0 || D == 0 || S == 0 || P == 0 || pages == 0 || start >= S) {
+        return -1;
+    }
+    const size_t need_pages = ((size_t)S + P - 1u) / P;
+    if (need_pages > pages) {
+        return -2;
+    }
+    const uint32_t hq = KV * 3u;
+    const size_t smem_bytes = (size_t)hq * D * sizeof(float);
+    k_attn_paged<<<1, hq, smem_bytes, g_streams[0]>>>(
+        dOut, dQ, dKPages, dVPages, dBlockTable, KV, D, S, P, pages, start);
     return (int)cudaGetLastError();
 }
 
