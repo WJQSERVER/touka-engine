@@ -24,8 +24,7 @@
 #define TOUKA_CUDA_HDR_BYTES 64u
 #define TOUKA_CUDA_MAX_STREAMS 4u
 
-namespace {
-
+// Must be the global-scope ::touka_buf_s the C header typedefs (touka_buf_t).
 struct touka_buf_s {
     uint32_t magic;
     uint32_t usage;
@@ -34,6 +33,8 @@ struct touka_buf_s {
 };
 static_assert(sizeof(touka_buf_s) <= TOUKA_CUDA_HDR_BYTES,
               "cuda buffer header must fit in the reserved 64 bytes");
+
+namespace {
 
 bool g_inited = false;
 size_t g_live_bufs = 0;
@@ -328,7 +329,7 @@ touka_status_t cuda_unsupported_op(const char *name) {
 }
 
 touka_status_t cuda_trellis_moe_fused(touka_buf_t, touka_buf_t, const touka_buf_t *, const uint32_t *,
-                                      uint32_t, uint32_t, uint32_t, uint32_t) {
+                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
     return cuda_unsupported_op("trellis_moe_fused");
 }
 
