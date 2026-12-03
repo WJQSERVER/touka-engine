@@ -97,17 +97,26 @@ static unsigned char *make_packed_expert(const float *e_f32, uint32_t H, uint32_
     float *su = (float *)(buf + h->up_scale);
     float *sd = (float *)(buf + h->down_scale);
 
-    for (size_t row = 0; row < codes; row++) {
-        const float amax = fmaxf(fabsf(e_f32[row]), fabsf(e_f32[codes + row]));
+    // gate/up are I x H: one row per intermediate unit, so scales index 0..I-1
+    // while the flat code payload runs 0..I*H-1 (using the flat index for the
+    // scales array wrote 2304x past its end).
+    for (uint32_t r = 0; r < I; r++) {
+        float amax = 0.0f;
+        for (uint32_t c = 0; c < H; c++) {
+            const float a = fabsf(e_f32[(size_t)r * H + c]);
+            const float b = fabsf(e_f32[codes + (size_t)r * H + c]);
+            if (a > amax) amax = a;
+            if (b > amax) amax = b;
+        }
         const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
-        sg[row] = s;
-        su[row] = s;
+        sg[r] = s;
+        su[r] = s;
         const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-        for (size_t c = 0; c < (size_t)H; c++) {
-            float a = e_f32[(size_t)row * H + c] * inv;
-            float b = e_f32[codes + (size_t)row * H + c] * inv;
-            qg[(size_t)row * H + c] = (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(a)));
-            qu[(size_t)row * H + c] = (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(b)));
+        for (uint32_t c = 0; c < H; c++) {
+            float a = e_f32[(size_t)r * H + c] * inv;
+            float b = e_f32[codes + (size_t)r * H + c] * inv;
+            qg[(size_t)r * H + c] = (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(a)));
+            qu[(size_t)r * H + c] = (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(b)));
         }
     }
     for (uint32_t j = 0; j < H; j++) {
