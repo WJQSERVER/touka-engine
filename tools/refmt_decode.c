@@ -230,7 +230,9 @@ int main(int argc, char **argv) {
         for (uint32_t r = 0; r < M; r++) {
             float amax = 0.0f;
             for (uint32_t c = 0; c < N; c++) {
-                w[(size_t)r * N + c] = (float)(((int)(r * 31u + c * 17u) % 255) - 127) / 127.0f;
+                // deterministic full-range sweep: [-1, 1] with both signs hit
+                w[(size_t)r * N + c] =
+                    (float)(((int)(c % 255u) - 127) ^ (int)((r & 1u) ? 0x7Fu : 0u)) / 127.0f;
                 const float v = fabsf(w[(size_t)r * N + c]);
                 if (v > amax) amax = v;
             }
@@ -238,23 +240,37 @@ int main(int argc, char **argv) {
             scales[r] = s;
             const float inv = 1.0f / s;
             for (uint32_t c = 0; c < N; c++) {
-                float v = w[(size_t)r * N + c] * inv;
-                v = floorf(v * 127.0f + 0.5f) / 127.0f;
-                codes[(size_t)r * N + c] = (unsigned char)(int)(v * 127.0f);
+                // quantize to a signed byte, then store the two's-complement
+                // bit pattern that decode_lm expects (lrintf, not (int), so
+                // float noise cannot truncate toward zero and lose a unit).
+                const int32_t q = (int32_t)lrintf(w[(size_t)r * N + c] * inv);
+                const int32_t clamped = q < -127 ? -127 : (q > 127 ? 127 : q);
+                codes[(size_t)r * N + c] = (unsigned char)(clamped & 0xFF);
             }
         }
         float *got = xmalloc((size_t)M * N * 4);
         decode_lm(codes, scales, M, N, K, got);
+        // The assertion is about the BIT semantics, not about quantization
+        // being lossless: decode(code, scale) must reproduce code*scale exactly
+        // (int8 quantization itself carries up to 1/127 of rounding error, and
+        // comparing against the original fp32 weights would measure that
+        // instead of the decoder). The rounded-weight error is printed for
+        // information only.
         double max_abs = 0.0;
+        double quant_err = 0.0;
         for (uint32_t r = 0; r < M; r++) {
             for (uint32_t c = 0; c < N; c++) {
-                const double d = fabs((double)got[(size_t)r * N + c] -
-                                      (double)w[(size_t)r * N + c]);
+                const int32_t q = (int32_t)(int8_t)codes[(size_t)r * N + c];
+                const double expect = (double)q * (double)scales[r];
+                const double d = fabs((double)got[(size_t)r * N + c] - expect);
                 if (d > max_abs) max_abs = d;
+                const double de = fabs((double)got[(size_t)r * N + c] -
+                                       (double)w[(size_t)r * N + c]);
+                if (de > quant_err) quant_err = de;
             }
         }
-        printf("refmt selftest (lm8): max_abs=%.4g %s\n", max_abs,
-               max_abs < 1e-6 ? "PASS" : "FAIL");
+        printf("refmt selftest (lm8): bit_diff=%.4g (quantization err %.4g) %s\n", max_abs,
+               quant_err, max_abs < 1e-6 ? "PASS" : "FAIL");
         free(w);
         free(codes);
         free(scales);
