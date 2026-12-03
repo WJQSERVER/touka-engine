@@ -175,6 +175,90 @@ __global__ void k_prefill_gemm_fp16(float *out, const float *w, const float *x, 
     }
 }
 
+// ---- int8 IMMA GEMM (sm_75): mma path for the INT8 route --------------------------
+// A (weights) = int8 [M x K] row-major; B (activations) = int8 [N x K] row-major.
+// Accumulate int32 in wmma fragments (16x16x32), convert to fp32 on write-back.
+// No scales yet — quant format (K8V4) is DRAFT-TBD; this validates the tensor-core
+// data path end to end. Zero-fill guards for edge tiles.
+constexpr int IMMA_BM = 64;
+constexpr int IMMA_BN = 64;
+constexpr int IMMA_BK = 32;
+
+__global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
+                                 unsigned M, unsigned N, unsigned K) {
+    __shared__ signed char sA[IMMA_BK][IMMA_BM + 8];
+    __shared__ signed char sB[IMMA_BK][IMMA_BN + 8];
+    __shared__ int32_t sC[IMMA_BM][IMMA_BN + 8];
+
+    const unsigned block_m = blockIdx.x * IMMA_BM;
+    const unsigned block_n = blockIdx.y * IMMA_BN;
+    const int warp_id = threadIdx.x / 32;
+    const int warp_m = warp_id % 4;
+    const int warp_n = warp_id / 4;
+    const int wm = warp_m * 16;
+    const int wn = warp_n * 32;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 32, int32_t> acc[2];
+    wmma::fill_fragment(acc[0], 0);
+    wmma::fill_fragment(acc[1], 0);
+
+    for (unsigned k0 = 0; k0 < K; k0 += IMMA_BK) {
+        for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA_BK; idx += blockDim.x) {
+            const unsigned r = idx / IMMA_BK;
+            const unsigned c = idx % IMMA_BK;
+            const unsigned gm = block_m + r;
+            const unsigned gk = k0 + c;
+            sA[c][r] = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
+        }
+        for (unsigned idx = threadIdx.x; idx < IMMA_BN * IMMA_BK; idx += blockDim.x) {
+            const unsigned r = idx / IMMA_BK;
+            const unsigned c = idx % IMMA_BK;
+            const unsigned gn = block_n + r;
+            const unsigned gk = k0 + c;
+            sB[c][r] = (gn < N && gk < K) ? B[(size_t)gn * K + gk] : (signed char)0;
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 32, signed char, wmma::col_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 32, signed char, wmma::row_major> fb;
+#pragma unroll
+        for (int jj = 0; jj < 2; jj++) {
+            wmma::load_matrix_sync(fa, &sA[0][wm], IMMA_BM + 8);
+            wmma::load_matrix_sync(fb, &sB[0][wn + jj * 16], IMMA_BN + 8);
+            wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
+        }
+        __syncthreads();
+    }
+
+    for (int jj = 0; jj < 2; jj++) {
+        wmma::store_matrix_sync(&sC[wm][wn + jj * 16], acc[jj], IMMA_BN + 8, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA_BN; idx += blockDim.x) {
+        const unsigned r = idx / IMMA_BN;
+        const unsigned c = idx % IMMA_BN;
+        const unsigned gm = block_m + r;
+        const unsigned gn = block_n + c;
+        if (gm < M && gn < N) {
+            out[(size_t)gn * M + gm] = (float)sC[r][c];
+        }
+    }
+}
+
+// Standalone INT8 IMMA GEMM entry (validation only — the vtable ABI stays frozen;
+// the real loader will call the equivalent packed-weight path once the quant
+// format lands in docs/model-format.md).
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
+    const signed char *A, const signed char *B, float *C, unsigned M, unsigned N, unsigned K) {
+    if (A == nullptr || B == nullptr || C == nullptr || M == 0 || N == 0 || K == 0) {
+        return -1;
+    }
+    const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
+    k_gemm_imma_int8<<<grid, 256>>>(A, B, C, M, N, K);
+    const cudaError_t e = cudaDeviceSynchronize();
+    return e == cudaSuccess ? 0 : -2;
+}
+
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
 // head; scores/softmax/accumulation mirror the CPU oracle exactly (3 dot
 // passes — dot recomputation is deliberate: no per-call scratch, oracle-first).
