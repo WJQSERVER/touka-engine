@@ -54,6 +54,7 @@ namespace {
 
 bool g_inited = false;
 size_t g_live_bufs = 0;
+unsigned g_sm_count = 0; // multiProcessorCount, captured at init (split-K tiling)
 cudaStream_t g_streams[TOUKA_CUDA_MAX_STREAMS] = {};
 thread_local char g_last_err[192] = "";
 
@@ -177,89 +178,13 @@ __global__ void k_prefill_gemm_fp16(float *out, const float *w, const float *x, 
     }
 }
 
-// ---- INT8 tensor-core path (via proven fp16 HMMA) ---------------------------------
-// Rationale: the fp16 wmma path below is validated end-to-end on T4 (gcc-grade
-// correctness gate). int8 inputs are converted to fp16 losslessly in smem (int8 ⊂
-// fp16 range), accumulated in fp32 — for |a|,|b| <= 15 and K <= 4096 the dot
-// products are exact in fp32. Native IMMA (mma.sync.m8n8k16.s8) is the next
-// step once the fragment layouts are validated on-device; tracked separately.
-// Computes out[n*M+m] = sum_k A[m,k]*B[n,k] with A int8, B int8 (oracle layout).
-constexpr int IMMA_BM = 64;
-constexpr int IMMA_BN = 64;
-constexpr int IMMA_BK = 32;
-
-__global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
-                                 unsigned M, unsigned N, unsigned K) {
-    __shared__ alignas(32) __half sA[IMMA_BK][IMMA_BM + 8];
-    __shared__ alignas(32) __half sB[IMMA_BK][IMMA_BN + 8];
-    __shared__ alignas(32) float sC[IMMA_BM][IMMA_BN + 8];
-
-    const unsigned block_m = blockIdx.x * IMMA_BM;
-    const unsigned block_n = blockIdx.y * IMMA_BN;
-    const int warp_id = threadIdx.x / 32;
-    const int warp_m = warp_id % 4;
-    const int warp_n = warp_id / 4;
-    const int wm = warp_m * 16;
-    const int wn = warp_n * 32;
-
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
-    wmma::fill_fragment(acc[0], 0.f);
-    wmma::fill_fragment(acc[1], 0.f);
-
-    for (unsigned k0 = 0; k0 < K; k0 += IMMA_BK) {
-        for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA_BK; idx += blockDim.x) {
-            const unsigned r = idx / IMMA_BK;
-            const unsigned c = idx % IMMA_BK;
-            const unsigned gm = block_m + r;
-            const unsigned gk = k0 + c;
-            const signed char v = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
-            sA[c][r] = __float2half((float)v);
-        }
-        for (unsigned idx = threadIdx.x; idx < IMMA_BN * IMMA_BK; idx += blockDim.x) {
-            const unsigned r = idx / IMMA_BK;
-            const unsigned c = idx % IMMA_BK;
-            const unsigned gn = block_n + r;
-            const unsigned gk = k0 + c;
-            const signed char v = (gn < N && gk < K) ? B[(size_t)gn * K + gk] : (signed char)0;
-            sB[c][r] = __float2half((float)v);
-        }
-        __syncthreads();
-
-        for (unsigned k16 = 0; k16 < IMMA_BK; k16 += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> fa;
-            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 8);
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
-#pragma unroll
-            for (int jj = 0; jj < 2; jj++) {
-                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 8);
-                wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
-            }
-        }
-        __syncthreads();
-    }
-
-    for (int jj = 0; jj < 2; jj++) {
-        wmma::store_matrix_sync(&sC[wm][wn + jj * 16], acc[jj], IMMA_BN + 8, wmma::mem_row_major);
-    }
-    __syncthreads();
-    for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA_BN; idx += blockDim.x) {
-        const unsigned r = idx / IMMA_BN;
-        const unsigned c = idx % IMMA_BN;
-        const unsigned gm = block_m + r;
-        const unsigned gn = block_n + c;
-        if (gm < M && gn < N) {
-            out[(size_t)gn * M + gm] = sC[r][c];
-        }
-    }
-}
-
 // ---- native int8 IMMA GEMM (sm_75: mma.sync.m8n8k16 via wmma 16x16x16 s8) ----------
 // Same tiling as the fp16 path; A/B fragments are native signed char.
 // Layouts mirror the fp16 kernel: sA[k][m] (col_major A), sB[k][n] (row_major B).
 // Leading dimensions must be multiples of 16 elements for s8 fragments.
 constexpr int IMMA16_BK = 32;
 
-__global__ void k_gemm_imma_native(const signed char *A, const signed char *B, float *out,
+__global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
                                    unsigned M, unsigned N, unsigned K) {
     __shared__ alignas(32) signed char sA[32][IMMA_BM + 16]; // ldm = 80 (mult of 16)
     __shared__ alignas(32) signed char sB[32][IMMA_BN + 16];
@@ -816,6 +741,31 @@ touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
 float *g_attn_scratch[TOUKA_CUDA_MAX_STREAMS] = {};
 size_t g_attn_scratch_cap[TOUKA_CUDA_MAX_STREAMS] = {};
 
+// Split-K tiling. The grid is (1, splits) with one block per split, so the
+// split count *is* the achieved occupancy: too few splits leaves most SMs idle
+// (the slide case used to run 2 blocks on a 40-SM part). Aim to fill every SM,
+// but never cut a chunk below ATTN_MIN_SPLIT_TOKENS so per-split work stays
+// worth a block.
+static constexpr unsigned ATTN_MIN_SPLIT_TOKENS = 32u;
+static constexpr unsigned ATTN_MAX_SPLITS = 512u;
+
+unsigned attn_split_count(unsigned span) {
+    if (span == 0u) {
+        return 1u;
+    }
+    const unsigned sm = g_sm_count != 0u ? g_sm_count : 40u;
+    const unsigned by_min_chunk = (span + ATTN_MIN_SPLIT_TOKENS - 1u) / ATTN_MIN_SPLIT_TOKENS;
+    const unsigned coarse = (span + 511u) / 512u; // 512 tokens per split baseline
+    unsigned splits = coarse > sm ? coarse : sm;
+    if (splits > by_min_chunk) {
+        splits = by_min_chunk;
+    }
+    if (splits > ATTN_MAX_SPLITS) {
+        splits = ATTN_MAX_SPLITS;
+    }
+    return splits == 0u ? 1u : splits;
+}
+
 touka_status_t attn_ensure_scratch(uint32_t stream_id, size_t need_floats) {
     if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
         set_err("attn scratch: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
@@ -870,7 +820,10 @@ touka_status_t cuda_init(int device_idx, uint64_t vram_budget_bytes) {
         e = cudaGetDeviceProperties(&prop, dev);
     }
     if (e == cudaSuccess) {
-        set_err("%s initialized (sm_%u%u)", prop.name, prop.major, prop.minor);
+        if (prop.multiProcessorCount > 0) {
+            g_sm_count = prop.multiProcessorCount;
+        }
+        set_err("%s initialized (sm_%u%u, %u SM)", prop.name, prop.major, prop.minor, g_sm_count);
     }
     return TOUKA_OK;
 }
@@ -1260,13 +1213,7 @@ touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k
         // partial online-softmax states are merged afterwards.
         const unsigned start = is_global ? 0u : (seq_len > window_size ? seq_len - window_size : 0u);
         const unsigned span = seq_len - start;
-        unsigned splits = (span + 511u) / 512u;
-        if (splits > 256u) {
-            splits = 256u;
-        }
-        if (splits == 0u) {
-            splits = 1u;
-        }
+        const unsigned splits = attn_split_count(span);
         const size_t stride = (size_t)head_dim + 2u;
         size_t need = 0;
         if (touka_mul_ovf((size_t)splits * hq_u, stride, &need)) {
@@ -1385,11 +1332,10 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
     }
     {
         const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
-#if defined(TOUKA_IMMA_NATIVE) && TOUKA_IMMA_NATIVE
-        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K); // fp16-convert fallback (validated)
-#else
-        k_gemm_imma_native<<<grid, 256>>>(dA, dB, dC, M, N, K); // native sm_75 IMMA
-#endif
+        // sm_75 native IMMA: mma.sync.m8n8k16.s8 with int32 accumulation, so the
+        // result is exact for any int8 range (the removed fp16-convert path
+        // accumulated ints in fp32 and lost exactness once K*127^2 > 2^24).
+        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K);
         e = cudaDeviceSynchronize();
     }
     if (e != cudaSuccess) {
@@ -1454,13 +1400,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
         return -3; // warp-per-head requires D multiple of 32, <= 256
     }
     const uint32_t hq = KV * 3u;
-    uint32_t splits = (S - start + 511u) / 512u;
-    if (splits > 256u) {
-        splits = 256u;
-    }
-    if (splits == 0u) {
-        splits = 1u;
-    }
+    const uint32_t splits = attn_split_count(S - start);
     const size_t stride = (size_t)D + 2u;
     size_t need = 0;
     if (touka_mul_ovf((size_t)splits * hq, stride, &need)) {
