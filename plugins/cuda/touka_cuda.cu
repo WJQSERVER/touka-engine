@@ -527,20 +527,20 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
 // anti-swap / paged-KV decode path (ABI v1 stays frozen: plugin-private export).
 // One thread per query head; online softmax in one pass, D accumulators in
 // dynamic shared memory. Token order is logical ascending (oracle order).
-__global__ void k_attn_paged(float *out, const float *q, const float *kp, const float *vp,
-                             const int32_t *block_table, unsigned KV, unsigned D, unsigned S,
-                             unsigned P, unsigned max_pages, unsigned start) {
-    // One warp per query head: 32 lanes split D (D % 32 == 0, D <= 256), so
-    // each lane owns at most 8 output accumulators in registers. Dot scores
-    // are reduced with butterfly shuffles; attention state (m, l) is warp-
-    // uniform. This replaces the 24-thread serial version, which was latency
-    // bound at <1 GB/s on the 128K paged path.
+__global__ void k_attn_paged_partial(float *scratch, const float *q, const float *kp,
+                                     const float *vp, const int32_t *block_table, unsigned KV,
+                                     unsigned D, unsigned P, unsigned max_pages, unsigned start,
+                                     unsigned S, unsigned chunk, unsigned stride) {
+    // One warp per query head; grid.y selects the token split. Each split
+    // writes a partial (m, l, acc[D]) into scratch for the merge kernel.
     const unsigned warp = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned h = blockIdx.x * (blockDim.x >> 5) + warp;
     if (h >= KV * 3u) {
         return;
     }
+    const unsigned begin = start + blockIdx.y * chunk;
+    const unsigned end = begin + chunk < S ? begin + chunk : S;
     const unsigned kvh = h / 3u;
     const float *qh = q + static_cast<size_t>(h) * D;
     const float scale = rsqrtf(static_cast<float>(D));
@@ -551,7 +551,7 @@ __global__ void k_attn_paged(float *out, const float *q, const float *kp, const 
     }
     float m = -INFINITY;
     float l = 0.0f;
-    for (unsigned t = start; t < S; ++t) {
+    for (unsigned t = begin; t < end; ++t) {
         const unsigned pg = t / P;
         const unsigned off = t - pg * P;
         const int32_t phys_i = block_table[static_cast<size_t>(kvh) * max_pages + pg];
@@ -569,24 +569,64 @@ __global__ void k_attn_paged(float *out, const float *q, const float *kp, const 
             local += qh[j] * kt[j];
         }
         #pragma unroll
-        for (unsigned off_s = 16; off_s > 0; off_s >>= 1) {
-            local += __shfl_xor_sync(0xffffffffu, local, (int)off_s, 32);
+        for (unsigned o = 16; o > 0; o >>= 1) {
+            local += __shfl_xor_sync(0xffffffffu, local, (int)o, 32);
         }
-        float s = local * scale;
-        if (s > m) {
-            const float r = __expf(m - s);
+        float sc = local * scale;
+        if (sc > m) {
+            const float r = __expf(m - sc);
             l *= r;
             for (unsigned i = 0; i < per_lane; ++i) {
                 acc[i] *= r;
             }
-            m = s;
+            m = sc;
         }
-        const float pr = __expf(s - m);
+        const float pr = __expf(sc - m);
         l += pr;
         for (unsigned i = 0; i < per_lane; ++i) {
             const unsigned j = lane + i * 32u;
             acc[i] += pr * vt[j];
         }
+    }
+    float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) + h) * stride);
+    dst[0] = m;
+    dst[1] = l;
+    for (unsigned i = 0; i < per_lane; ++i) {
+        dst[2u + lane + i * 32u] = acc[i];
+    }
+}
+
+__global__ void k_attn_paged_merge(float *out, const float *scratch, unsigned KV, unsigned D,
+                                   unsigned splits, unsigned stride) {
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned h = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (h >= KV * 3u) {
+        return;
+    }
+    const unsigned per_lane = D >> 5;
+    float acc[8];
+    for (unsigned i = 0; i < per_lane; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (unsigned sp = 0; sp < splits; ++sp) {
+        const float *p = scratch + ((static_cast<size_t>(sp) * (KV * 3u) + h) * stride);
+        const float m2 = p[0];
+        const float l2 = p[1];
+        if (l2 <= 0.0f) {
+            continue; // empty split (all pages unmapped)
+        }
+        const float new_m = fmaxf(m, m2);
+        const float s_old = __expf(m - new_m);
+        const float s_new = __expf(m2 - new_m);
+        l = l * s_old + l2 * s_new;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            const unsigned j = lane + i * 32u;
+            acc[i] = acc[i] * s_old + p[2u + j] * s_new;
+        }
+        m = new_m;
     }
     const float inv = 1.0f / l;
     float *oh = out + static_cast<size_t>(h) * D;
@@ -727,6 +767,10 @@ touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
     }
     return TOUKA_OK;
 }
+
+// Persistent scratch for split-K paged attention (grown as needed).
+float *g_paged_scratch = nullptr;
+size_t g_paged_scratch_cap = 0;
 
 // ---- vtable ---------------------------------------------------------------------------------
 
@@ -1316,8 +1360,34 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
         return -3; // warp-per-head requires D multiple of 32, <= 256
     }
     const uint32_t hq = KV * 3u;
-    k_attn_paged<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
-        dOut, dQ, dKPages, dVPages, dBlockTable, KV, D, S, P, pages, start);
+    uint32_t splits = (S - start + 2047u) / 2048u;
+    if (splits > 64u) {
+        splits = 64u;
+    }
+    const size_t stride = (size_t)D + 2u;
+    size_t need = 0;
+    if (touka_mul_ovf((size_t)splits * hq, stride, &need)) {
+        return -4;
+    }
+    if (g_paged_scratch_cap < need) {
+        if (g_paged_scratch != nullptr) {
+            (void)cudaFree(g_paged_scratch);
+            g_paged_scratch = nullptr;
+            g_paged_scratch_cap = 0;
+        }
+        const cudaError_t ae = cudaMalloc(&g_paged_scratch, need * sizeof(float));
+        if (ae != cudaSuccess) {
+            return (int)ae;
+        }
+        g_paged_scratch_cap = need;
+    }
+    const uint32_t chunk = ((S - start) + splits - 1u) / splits;
+    const dim3 grid((hq + 7u) / 8u, splits);
+    k_attn_paged_partial<<<grid, 256, 0, g_streams[0]>>>(
+        g_paged_scratch, dQ, dKPages, dVPages, dBlockTable, KV, D, P, pages, start, S, chunk,
+        static_cast<unsigned>(stride));
+    k_attn_paged_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
+        dOut, g_paged_scratch, KV, D, splits, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();
 }
 
