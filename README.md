@@ -65,7 +65,7 @@ src/app/          touka CLI
 src/testutil/     假模型生成 / 临时目录（测试基建）
 tools/            touka-gen-fake-model
 tests/            ctest 单测（json / loader / tokenizer / cpu backend / smoke）
-docs/             model-format.md（DRAFT 规范）、attention.md（attention 实现状态）
+docs/             model-format.md（DRAFT 规范）、attention.md（attention 实现状态）、bench.md（算子基准汇总）
 ```
 
 ## 关键设计决策（plan v1.1）

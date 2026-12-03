@@ -1,0 +1,62 @@
+# 算子基准汇总（touka-engine）
+
+> 环境：Tesla T4（sm_75，driver 580.82.07，15360 MiB），CUDA 12.6 / nvcc，host = clang-23。
+> Vulkan 数字来自同一台机器的 **lavapipe（软件光栅）**，仅用于正确性与相对趋势，不代表 RDNA2 真机。
+> 所有数字均为 Colab T4 实测（`colab/t4_validate.py`、`colab/t4_paged_128k.py`），非估算。
+
+## 1. 复现命令
+
+```bash
+# 全量 A3 ladder + 算子 bench（CUDA + VK/lavapipe）
+colab run --gpu T4 --session touka-t4 --timeout 900 colab/t4_validate.py
+
+# 128K 分页 attention（1 GiB KV 页池，单独脚本）
+colab run --gpu T4 --session touka-t4 --timeout 900 colab/t4_paged_128k.py
+
+# 仅 DP4A GEMV（快速迭代，不装 LLVM）
+colab run --gpu T4 --session touka-t4 --timeout 600 colab/gemv_debug.py
+```
+
+## 2. GEMV / GEMM
+
+| 算子 | 几何 | 基线 | 优化后 | 加速比 | 正确性 |
+|---|---|---|---|---|---|
+| fp32 GEMV | M=K=4096 | 796.5 µs / 10.5 GFLOP/s | — | — | A3 `max_abs_diff=6.7e-06` |
+| **INT8 DP4A GEMV** | M=K=4096 | fp32 796.5 µs | **68.3 µs / 245.7 GB/s** | **11.6×** | `mismatches=0`（host int oracle 逐位） |
+| fp16 HMMA GEMM | 128×32×1024 | — | 569.2 µs / **117.9 GFLOP/s** | 2.4× vs fp32 | A3 PASS |
+| INT8 IMMA GEMM | 3 组形状 | — | — | — | 三组 `max_abs_err=0 mismatch=0` |
+
+## 3. Attention（GQA-3，D=128）
+
+| 路径 | slide (S=4096,W=1024) | global (S=4096) |
+|---|---|---|
+| CUDA 3-pass（原始） | 553 ms | 2.21 s |
+| CUDA 融合单 pass（shared 累加器） | 12.8 ms | 50.9 ms |
+| VK 融合单 pass（GLSL，lavapipe） | 28.8 ms | 91 ms |
+
+## 4. 分页 attention（plugin 私有导出，v1 vtable 不变）
+
+P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known-answer 对拍。
+
+| 实现 | S=4096 | S=131072 | 有效带宽 |
+|---|---|---|---|
+| 每 head 一线程（串行） | 62.5 ms | 1.65 s | 0.6 GB/s |
+| warp-per-head | 7.7 ms | 158 ms | 6.8 GB/s |
+| + split-K/merge（≤64 splits） | 4.0 ms | 14.3 ms | 75.1 GB/s |
+
+## 5. MoE / QKV
+
+| 算子 | 几何 | 基线 | 优化后 | 加速比 | 正确性 |
+|---|---|---|---|---|---|
+| fused MoE | H=512, I=1024, E=8, top-2 | 52.58 ms | **2.18 ms** | **24×** | A3 `max_abs_diff=2.5e-05`（与基线同值） |
+| fused QKV | H=512, KV=8, D=128 | 三次独立 launch 368.9 µs / 14.2 GFLOP/s | **单 launch 126.5 µs / 41.4 GFLOP/s** | **2.9×** | `mismatches=0`（逐位） |
+
+## 6. 解读
+
+- **decode 是内存受限**：DP4A GEMV 的 245.7 GB/s 已是 T4 峰值（~320 GB/s）的 77%，
+  继续优化的空间在**权重位宽**（4-bit trellis 可再省 50% 流量），不在算子本身。
+- **prefill 是算力受限**：HMMA 117.9 GFLOP/s；INT8 IMMA 已 bit-exact，量化 prefill 待 K8V4 定稿。
+- **attention 的收益来自算法结构而非硬件**：3-pass→单 pass 省掉 O(SD²)；
+  split-K 把 24 个 head 摊到 64 个 block；共享 K/V 读取可再省 3× 流量。
+- **MoE/QKV 的收益来自并行度与 launch 数**：单线程 FFN → 每专家 256 线程；
+  3 次 launch → 1 次 launch。
