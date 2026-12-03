@@ -1,7 +1,12 @@
 #version 450
 // touka-engine — GQA-3 decode attention (fp32 oracle semantics): one invocation
 // per query head; kv head = h / 3; sliding window unless start == 0 covers all.
-// scores = dot(q,k)/sqrt(D), stable softmax, out = sum p_t * v_t.
+// Single-pass online softmax: dot, running max/sum and all D output
+// accumulators advance in the same token loop. The old 3-pass form paid
+// O(S·D²) in the output pass; this is O(S·D), matching the CUDA fused kernel.
+// Accumulators are invocation-local (MAX_D fixed: GLSL has no uniform-sized
+// local arrays); head dims above MAX_D are rejected by the host dispatcher.
+#define MAX_D 256
 layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) readonly buffer QBuf { float q_buf[]; };
@@ -18,45 +23,45 @@ layout(push_constant) uniform PushConstants {
 
 void main() {
     const uint h = gl_GlobalInvocationID.x;
-    if (h >= pc.hd * 3u) {
+    const uint D = pc.dim;
+    if (h >= pc.hd * 3u || D > MAX_D) {
         return;
     }
     const uint kvh = h / 3u;
-    const uint D = pc.dim;
     const float scale = inversesqrt(float(D));
     const uint sbase = kvh * pc.seq * D;
     const uint qbase = h * D;
 
-    float smax = -3.4e38;
-    for (uint t = pc.start; t < pc.seq; ++t) {
-        float acc = 0.0;
-        const uint kbase = sbase + t * D;
-        for (uint j = 0u; j < D; ++j) {
-            acc += q_buf[qbase + j] * k_buf[kbase + j];
-        }
-        smax = max(smax, acc * scale);
-    }
-    float sum = 0.0;
-    for (uint t = pc.start; t < pc.seq; ++t) {
-        float acc = 0.0;
-        const uint kbase = sbase + t * D;
-        for (uint j = 0u; j < D; ++j) {
-            acc += q_buf[qbase + j] * k_buf[kbase + j];
-        }
-        sum += exp(acc * scale - smax);
-    }
-    const float inv = 1.0 / sum;
-    const uint obase = h * D;
+    float acc[MAX_D];
     for (uint j = 0u; j < D; ++j) {
-        float acc = 0.0;
-        for (uint t = pc.start; t < pc.seq; ++t) {
-            float s = 0.0;
-            const uint kbase = sbase + t * D;
-            for (uint d = 0u; d < D; ++d) {
-                s += q_buf[qbase + d] * k_buf[kbase + d];
-            }
-            acc += exp(s * scale - smax) * inv * v_buf[kbase + j];
+        acc[j] = 0.0;
+    }
+
+    float m = -3.4e38;
+    float l = 0.0;
+    for (uint t = pc.start; t < pc.seq; ++t) {
+        const uint kbase = sbase + t * D;
+        float s = 0.0;
+        for (uint j = 0u; j < D; ++j) {
+            s += q_buf[qbase + j] * k_buf[kbase + j];
         }
-        out_buf[obase + j] = acc;
+        s *= scale;
+        if (s > m) {
+            const float r = exp(m - s); // 0 on the first token
+            l *= r;
+            for (uint j = 0u; j < D; ++j) {
+                acc[j] *= r;
+            }
+            m = s;
+        }
+        const float p = exp(s - m);
+        l += p;
+        for (uint j = 0u; j < D; ++j) {
+            acc[j] += p * v_buf[kbase + j];
+        }
+    }
+    const float inv = 1.0 / l;
+    for (uint j = 0u; j < D; ++j) {
+        out_buf[qbase + j] = acc[j] * inv;
     }
 }

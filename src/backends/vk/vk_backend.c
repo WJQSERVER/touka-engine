@@ -1239,6 +1239,12 @@ static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_bu
         set_err("attn: degenerate geometry (kv=%u D=%u S=%u)", num_kv_heads, head_dim, seq_len);
         return TOUKA_ERR_INVALID_ARG;
     }
+    // The fused shader keeps D accumulators in invocation-local registers
+    // (MAX_D = 256); reject larger heads instead of silently skipping work.
+    if (head_dim > 256u) {
+        set_err("attn: head_dim %u exceeds shader MAX_D=256", head_dim);
+        return TOUKA_ERR_INVALID_ARG;
+    }
     if (!is_global && window_size == 0) {
         set_err("attn: sliding layer requires window_size > 0");
         return TOUKA_ERR_INVALID_ARG;
