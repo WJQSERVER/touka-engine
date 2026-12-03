@@ -499,17 +499,22 @@ __global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigne
     }
 }
 
-__global__ void k_moe_expert_fp32(float *out, const float *hidden, const float *e,
-                                  const float *wts, unsigned k_idx, unsigned H, unsigned I) {
+// One block per active expert (expert-sorted dispatch): 256 threads cooperate
+// on the FFN. Each dot keeps ascending index order, so results stay bit-exact
+// against the serial CPU oracle; per-expert outputs land in separate scratch
+// slots and k_moe_reduce_fp32 folds them with the router weights.
+__global__ void k_moe_expert_fp32(float *scratch, const float *hidden, const float *e,
+                                  unsigned H, unsigned I) {
     extern __shared__ float act[];
-    if (threadIdx.x != 0) {
-        return;
-    }
+    const unsigned k_idx = blockIdx.x; // active expert slot
+    const unsigned tid = threadIdx.x;
+    const unsigned stride = blockDim.x;
     const float *wg = e;
     const float *wu = e + static_cast<size_t>(H) * I;
     const float *wd = e + 2u * static_cast<size_t>(H) * I;
-    const float w = wts[k_idx];
-    for (unsigned i = 0; i < I; ++i) {
+
+    // gate/up: one thread per intermediate unit (ascending t within each dot)
+    for (unsigned i = tid; i < I; i += stride) {
         float g = 0.0f;
         float u = 0.0f;
         const float *grow = wg + static_cast<size_t>(i) * H;
@@ -520,13 +525,28 @@ __global__ void k_moe_expert_fp32(float *out, const float *hidden, const float *
         }
         act[i] = (g / (1.0f + expf(-g))) * u; // silu(g) * u
     }
-    for (unsigned j = 0; j < H; ++j) {
+    __syncthreads();
+    // down: one thread per output column; writes its own slot (no cross-block race)
+    float *dst = scratch + static_cast<size_t>(k_idx) * H;
+    for (unsigned j = tid; j < H; j += stride) {
         float acc = 0.0f;
         const float *drow = wd + static_cast<size_t>(j) * I;
         for (unsigned i = 0; i < I; ++i) {
             acc += drow[i] * act[i];
         }
-        out[j] += w * acc;
+        dst[j] = acc;
+    }
+}
+
+__global__ void k_moe_reduce_fp32(float *hidden, const float *scratch, const float *wts,
+                                  unsigned top_k, unsigned H) {
+    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (unsigned j = tid; j < H; j += gridDim.x * blockDim.x) {
+        float acc = 0.0f;
+        for (unsigned k = 0; k < top_k; ++k) {
+            acc += wts[k] * scratch[static_cast<size_t>(k) * H + j];
+        }
+        hidden[j] = acc;
     }
 }
 
@@ -539,17 +559,22 @@ float *g_wts_dev = nullptr;
 size_t g_wts_cap = 0;
 
 touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
-    if (g_moe_scratch_cap < H) {
+    size_t slots = 0;
+    if (touka_mul_ovf(H, top_k, &slots)) {
+        set_err("moe scratch geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    if (g_moe_scratch_cap < slots) {
         if (g_moe_scratch != nullptr) {
             (void)cudaFree(g_moe_scratch);
             g_moe_scratch = nullptr;
             g_moe_scratch_cap = 0;
         }
-        const cudaError_t e = cudaMalloc(&g_moe_scratch, H * sizeof(float));
+        const cudaError_t e = cudaMalloc(&g_moe_scratch, slots * sizeof(float));
         if (e != cudaSuccess) {
             return cuda_err("moe scratch cudaMalloc", e);
         }
-        g_moe_scratch_cap = H;
+        g_moe_scratch_cap = slots;
     }
     if (g_ids_cap < top_k) {
         if (g_ids_dev != nullptr) {
@@ -883,21 +908,18 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
     k_moe_router_fp32<<<1, 1, 0, g_streams[stream_id]>>>(
         g_wts_dev, reinterpret_cast<const float *>(buf_payload(router_logits)), g_ids_dev,
         top_k);
-    e = cudaMemsetAsync(g_moe_scratch, 0, H * sizeof(float), g_streams[stream_id]);
-    if (e != cudaSuccess) {
-        return cuda_err("moe scratch memset", e);
-    }
+    // Expert-sorted dispatch: all active experts in one grid, one block each;
+    // outputs go to independent slots, then a small reduce folds them in order.
+    const float *d_hidden = reinterpret_cast<const float *>(buf_payload(hidden));
     for (uint32_t k = 0; k < top_k; k++) {
-        k_moe_expert_fp32<<<1, 1, I * sizeof(float), g_streams[stream_id]>>>(
-            g_moe_scratch, reinterpret_cast<const float *>(buf_payload(hidden)),
-            reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])), g_wts_dev, k,
+        k_moe_expert_fp32<<<1, 256, I * sizeof(float), g_streams[stream_id]>>>(
+            g_moe_scratch + static_cast<size_t>(k) * H, d_hidden,
+            reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])),
             hidden_size, intermediate_size);
     }
-    e = cudaMemcpyAsync(buf_payload(hidden), g_moe_scratch, H * sizeof(float),
-                        cudaMemcpyDeviceToDevice, g_streams[stream_id]);
-    if (e != cudaSuccess) {
-        return cuda_err("moe hidden D2D", e);
-    }
+    k_moe_reduce_fp32<<<1, 256, 0, g_streams[stream_id]>>>(
+        reinterpret_cast<float *>(buf_payload(hidden)), g_moe_scratch, g_wts_dev, top_k,
+        hidden_size);
     e = cudaGetLastError();
     return e == cudaSuccess ? TOUKA_OK : cuda_err("moe launch", e);
 }
