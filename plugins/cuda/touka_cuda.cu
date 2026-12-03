@@ -2340,15 +2340,28 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_fa_dev(
     // 48 KiB default dynamic-smem cap on sm_75, which made every launch fail
     // with cudaErrorInvalidValue (the kernel silently never ran). Raise the
     // per-function cap once; T4 tops out at 64 KiB.
-    static bool fa_smem_raised = false;
-    if (!fa_smem_raised) {
+    static int fa_smem_cap = -1; // resolved once: sm_75 allows 64 KiB minus static
+    if (fa_smem_cap < 0) {
+        int dev = 0;
+        (void)cudaGetDevice(&dev);
+        int cap = 0;
+        const cudaError_t qe =
+            cudaDeviceGetAttribute(&cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        if (qe != cudaSuccess) {
+            return (int)qe;
+        }
+        // the kernel also uses ~1 KiB of static shared memory; the opt-in cap
+        // covers dynamic only, so leave headroom below the reported maximum.
+        if (cap > 1024) {
+            cap -= 1024;
+        }
         const cudaError_t ae = cudaFuncSetAttribute(
             reinterpret_cast<const void *>(k_attn_fa_tile),
-            cudaFuncAttributeMaxDynamicSharedMemorySize, 64u * 1024u);
+            cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
         if (ae != cudaSuccess) {
             return (int)ae;
         }
-        fa_smem_raised = true;
+        fa_smem_cap = cap;
     }
     const size_t smem_bytes = 2u * static_cast<size_t>(48u) * D * sizeof(float);
     k_attn_fa_tile<<<dim3(KV, splits), 256, smem_bytes, g_streams[0]>>>(
