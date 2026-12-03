@@ -180,8 +180,10 @@ __global__ void k_prefill_gemm_fp16(float *out, const float *w, const float *x, 
 
 // ---- native int8 IMMA GEMM (sm_75: mma.sync.m8n8k16 via wmma 16x16x16 s8) ----------
 // Same tiling as the fp16 path; A/B fragments are native signed char.
-// Layouts mirror the fp16 kernel: sA[k][m] (col_major A), sB[k][n] (row_major B).
+// Layouts: sA[k][m] (col_major A), sB[k][n] (row_major B).
 // Leading dimensions must be multiples of 16 elements for s8 fragments.
+constexpr int IMMA_BM = 64;
+constexpr int IMMA_BN = 64;
 constexpr int IMMA16_BK = 32;
 
 __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
@@ -740,7 +742,7 @@ size_t g_ids_cap = 0;
 float *g_wts_dev = nullptr;
 size_t g_wts_cap = 0;
 
-touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
+touka_status_t moe_ensure_scratch(size_t H, size_t I, size_t top_k) {
     size_t slots = 0;
     if (touka_mul_ovf(H, top_k, &slots)) {
         set_err("moe scratch geometry overflows");
@@ -1157,7 +1159,7 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
             return st;
         }
     }
-    st = moe_ensure_scratch(H, top_k);
+    st = moe_ensure_scratch(H, I, top_k);
     if (st != TOUKA_OK) {
         return st;
     }
