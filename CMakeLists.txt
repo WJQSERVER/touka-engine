@@ -38,14 +38,16 @@ set(CMAKE_C_EXTENSIONS OFF)
 # for that (e.g. thread_local relocations in shared objects).
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Language-scoped: nvcc's -Werror does not understand C-only warning names
+# like implicit-function-declaration, so these must stay C-only.
 add_compile_options(
-    -O3
-    -Wall
-    -Wextra
-    -Werror=implicit-function-declaration
+    $<$<COMPILE_LANGUAGE:C>:-O3>
+    $<$<COMPILE_LANGUAGE:C>:-Wall>
+    $<$<COMPILE_LANGUAGE:C>:-Wextra>
+    $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
 )
 if(TOUKA_WERROR)
-    add_compile_options(-Werror)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror>)
 endif()
 
 # MSVC's CRT marks fopen/strcpy & co. as deprecated ("use fopen_s"). The
