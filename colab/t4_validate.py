@@ -60,6 +60,10 @@ def main() -> int:
     # 0) `colab run` uploads only this script — clone the repo and chdir.
     if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
         sh(f"git clone --depth 1 {REPO_URL} {REPO_DIR}")
+    else:
+        # Session reuse: always validate the latest main, not a stale checkout.
+        sh("git -C " + REPO_DIR + " fetch --depth 1 origin main")
+        sh("git -C " + REPO_DIR + " reset --hard FETCH_HEAD")
     os.chdir(REPO_DIR)
 
     # 1) environment sanity
