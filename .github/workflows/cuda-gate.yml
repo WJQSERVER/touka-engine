@@ -28,11 +28,12 @@ jobs:
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
     steps:
-      - name: Install tooling (git/ninja in container)
+      - name: Install tooling (git/ninja/cmake in container)
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ninja-build binutils ca-certificates
+          apt-get install -y --no-install-recommends git ninja-build cmake binutils ca-certificates
           nvcc --version
+          cmake --version
 
       - uses: actions/checkout@v7
 
