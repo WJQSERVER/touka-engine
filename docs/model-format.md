@@ -76,6 +76,8 @@ GQA-3 attention（S=4096，D=128，window=1024）单 pass 在线 softmax：
 slide 12.8 ms / global 50.9 ms，相比原 3-pass（553 ms / 2.21 s）约 43×，
 `max_abs_diff < 1e-7`（A3 容差 2e-4）。VK 同构 GLSL（invocation-local acc，MAX_D=256）
 在 lavapipe 上 28.8 ms / 91 ms（原 1.36 s / 5.47 s，~47–60×）。
+MoE 并行 expert dispatch（每专家 256 线程 + slot 归约）52.6 ms → 2.18 ms（~24×）；
+fused QKV 单 launch 126.5 µs / 41.4 GFLOP/s，三次独立 launch 368.9 µs（~2.9×）。
 CUDA 5 算子 + VK 5 算子 A3 ladder 全 PASS。
 
 ### 5.2 位流布局（DRAFT-TBD，待官方仓库对拍）
