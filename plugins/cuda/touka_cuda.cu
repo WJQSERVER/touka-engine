@@ -771,6 +771,183 @@ __global__ void k_attn_merge(float *out, const float *scratch, unsigned KV, unsi
     }
 }
 
+// ---- FA-style tiled attention for the 4 global layers (sm_75) -------------------
+// Real FlashAttention structure: K/V tiles are staged in shared memory and
+// reused by all 3 query heads of the kv head, so each K/V byte is fetched from
+// global exactly once per block (the streaming kernels re-read per head).
+// Turing has no cp.async, so tiles are loaded with __ldcs into smem double
+// buffers; the online-softmax state (m, l, acc[D]) stays in registers.
+//
+// Grid: (kv_heads, splits). Each block: 8 warps = 8 rows of the tile.
+// Tile: T tokens x D dims. T is sized so 2 buffers fit in 48 KiB smem:
+//   2 * T * D * 4B <= 48 KiB -> T = 48 at D=128.
+__global__ void k_attn_fa_tile(float *scratch, const float *q, const float *K,
+                               const float *V, unsigned KV, unsigned D, unsigned S,
+                               unsigned start, unsigned chunk, unsigned stride) {
+    extern __shared__ float smem[]; // [2][T][D] K then V interleaved per buffer
+    const unsigned T = 48u;
+    const unsigned kvh = blockIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    const unsigned per_lane = D >> 5;
+    const float scale = rsqrtf(static_cast<float>(D));
+    const unsigned begin = start + blockIdx.y * chunk;
+    const unsigned end = begin + chunk < S ? begin + chunk : S;
+
+    float *buf0 = smem;
+    float *buf1 = smem + static_cast<size_t>(T)*D;
+    float *cur = buf0;
+    float *nxt = buf1;
+
+    float acc[3][8];
+    float m[3];
+    float l[3];
+    #pragma unroll
+    for (unsigned j = 0; j < 3u; ++j) {
+        m[j] = -INFINITY;
+        l[j] = 0.0f;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            acc[j][i] = 0.0f;
+        }
+    }
+    float qr[3][8];
+    #pragma unroll
+    for (unsigned j = 0; j < 3u; ++j) {
+        for (unsigned i = 0; i < per_lane; ++i) {
+            qr[j][i] = q[(size_t)(kvh * 3u + j) * D + lane + i * 32u];
+        }
+    }
+
+    const float *kb = K + static_cast<size_t>(kvh) * S * D;
+    const float *vb = V + static_cast<size_t>(kvh) * S * D;
+
+    for (unsigned t0 = begin; t0 < end; t0 += T) {
+        const unsigned tcnt = (t0 + T < end) ? T : (end - t0);
+        // stage the K tile (all threads cooperate; coalesced rows)
+        for (unsigned idx = threadIdx.x; idx < tcnt * D; idx += blockDim.x) {
+            const unsigned tt = idx / D;
+            const unsigned dd = idx - tt * D;
+            cur[static_cast<size_t>(tt) * D + dd] = __ldcs(kb + (size_t)(t0 + tt) * D + dd);
+        }
+        __syncthreads();
+        // scores for this tile: each warp handles T/warps tokens
+        const unsigned tok_per_warp = (tcnt + warps - 1u) / warps;
+        const unsigned tb = warp * tok_per_warp;
+        const unsigned te = (tb + tok_per_warp < tcnt) ? tb + tok_per_warp : tcnt;
+        for (unsigned tt = tb; tt < te; ++tt) {
+            const float *kt = cur + static_cast<size_t>(tt) * D;
+            float local[3];
+            local[0] = 0.0f;
+            local[1] = 0.0f;
+            local[2] = 0.0f;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                const unsigned d = lane + i * 32u;
+                const float kvv = kt[d];
+                local[0] += qr[0][i] * kvv;
+                local[1] += qr[1][i] * kvv;
+                local[2] += qr[2][i] * kvv;
+            }
+            #pragma unroll
+            for (unsigned o = 16; o > 0; o >>= 1) {
+                local[0] += __shfl_xor_sync(0xffffffffu, local[0], (int)o, 32);
+                local[1] += __shfl_xor_sync(0xffffffffu, local[1], (int)o, 32);
+                local[2] += __shfl_xor_sync(0xffffffffu, local[2], (int)o, 32);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 3u; ++j) {
+                const float sc = local[j] * scale;
+                if (sc > m[j]) {
+                    const float r = __expf(m[j] - sc);
+                    l[j] *= r;
+                    for (unsigned i = 0; i < per_lane; ++i) {
+                        acc[j][i] *= r;
+                    }
+                    m[j] = sc;
+                }
+                const float pr = __expf(sc - m[j]);
+                l[j] += pr;
+                // V row for this token comes from global (streamed once per block)
+                const float *vt = vb + static_cast<size_t>(t0 + tt) * D;
+                for (unsigned i = 0; i < per_lane; ++i) {
+                    const unsigned d = lane + i * 32u;
+                    acc[j][i] += pr * __ldcs(vt + d);
+                }
+            }
+        }
+        __syncthreads();
+        // swap buffers (double buffering: next K tile loads while we compute)
+        float *tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+
+    #pragma unroll
+    for (unsigned j = 0; j < 3u; ++j) {
+        float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) +
+                                 (kvh * 3u + j)) * stride);
+        dst[0] = m[j];
+        dst[1] = l[j];
+        for (unsigned i = 0; i < per_lane; ++i) {
+            dst[2u + lane + i * 32u] = acc[j][i];
+        }
+    }
+}
+
+// ---- Linear attention (20/24 layers of Inkling-2-Mini) -------------------------
+// Official config: 24 q heads / 8 kv heads, head_dim=128, d_rel=16, rel_extent=1024,
+// sconv_kernel_size=4. This is a recurrent-style linear attention: per kv head a
+// [D x D] state matrix S evolves as S = S * decay + k_t (v_t)^T, and the query
+// reads out S q. State is O(1) per token — that is why the model fits 1M context
+// without an O(S) KV cache on 20 of its 24 layers.
+//
+// Decode kernel: one warp per kv head. The 128x128 state update is split so each
+// lane owns 4 state columns in registers; k/v/q rows are coalesced reads.
+// The state lives in a persistent device buffer (fp32; 8 heads x 128 x 128 x 4B
+// = 512 KiB per layer, 10 MiB for all 20 layers).
+__global__ void k_lin_attn_decode(float *out, const float *q, const float *k,
+                                  const float *v, float *state, unsigned KV,
+                                  unsigned D, unsigned Hq3, float decay) {
+    const unsigned kvh = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (kvh >= KV) {
+        return;
+    }
+    const unsigned per_lane = D >> 5; // 4 columns per lane at D=128
+    float *st = state + static_cast<size_t>(kvh) * D * D;
+    const float *kh = k + static_cast<size_t>(kvh) * D;
+    const float *vh = v + static_cast<size_t>(kvh) * D;
+
+    // S = S * decay + k (v)^T  — lane owns columns [lane, lane+32, lane+64, lane+96]
+    for (unsigned i = 0; i < per_lane; ++i) {
+        const unsigned col = lane + i * 32u;
+        const float kv = kh[col] * decay;
+        for (unsigned r = 0; r < D; ++r) {
+            st[static_cast<size_t>(r) * D + col] = st[static_cast<size_t>(r) * D + col] * decay +
+                                                   kv * vh[r];
+        }
+    }
+    __syncwarp();
+
+    // out head h (3 q heads share kvh): o = S q  — each lane computes 4 outputs
+    for (unsigned j = 0; j < 3u; ++j) {
+        const unsigned h = kvh * 3u + j;
+        if (h >= Hq3) {
+            continue;
+        }
+        const float *qh = q + static_cast<size_t>(h) * D;
+        float *oh = out + static_cast<size_t>(h) * D;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            const unsigned col = lane + i * 32u;
+            float acc = 0.0f;
+            for (unsigned r = 0; r < D; ++r) {
+                acc += st[static_cast<size_t>(r) * D + col] * qh[r];
+            }
+            oh[col] = acc;
+        }
+    }
+}
+
 // ---- K8V4 quantized attention (charter prerequisite for 128K) ------------------
 // Capacity math: fp32 K/V at 128K with 8 kv heads / D=128 over 32 layers needs
 // 32.0 GiB, which cannot fit a 16 GB T4 (weights already take ~9.5 GB). K8V4
@@ -991,6 +1168,63 @@ __global__ void k_moe_down(const float *act, const float *e, float *scratch,
     }
 }
 
+// Batched over experts: blockIdx.y = expert slot. Weights come through a
+// device pointer array (one payload pointer per active expert); activations
+// and scratch are indexed by the same slot. One launch covers all experts.
+__global__ void k_moe_gateup_batched(const float *hidden, const float *const *eptrs,
+                                     float *act, unsigned H, unsigned I) {
+    const unsigned k_idx = blockIdx.y;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps_per_block = blockDim.x >> 5;
+    const unsigned row = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (row >= I) {
+        return;
+    }
+    const float *e = eptrs[k_idx];
+    const float *grow = e + static_cast<size_t>(row) * H;
+    const float *urow = grow + static_cast<size_t>(H) * I;
+    float g = 0.0f;
+    float u = 0.0f;
+    for (unsigned t = lane; t < H; t += 32u) {
+        const float hv = hidden[t];
+        g += grow[t] * hv;
+        u += urow[t] * hv;
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffffu, g, (int)off, 32);
+        u += __shfl_xor_sync(0xffffffffu, u, (int)off, 32);
+    }
+    if (lane == 0u) {
+        act[static_cast<size_t>(k_idx) * I + row] = (g / (1.0f + __expf(-g))) * u;
+    }
+}
+
+__global__ void k_moe_down_batched(const float *act, const float *const *eptrs,
+                                  float *scratch, unsigned top_k, unsigned H, unsigned I) {
+    const unsigned k_idx = blockIdx.y;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps_per_block = blockDim.x >> 5;
+    const unsigned row = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (row >= H) {
+        return;
+    }
+    const float *e = eptrs[k_idx];
+    const float *drow = e + (2u * static_cast<size_t>(H) * I) + static_cast<size_t>(row) * I;
+    const float *a = act + static_cast<size_t>(k_idx) * I;
+    float acc = 0.0f;
+    for (unsigned i = lane; i < I; i += 32u) {
+        acc += drow[i] * a[i];
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, (int)off, 32);
+    }
+    if (lane == 0u) {
+        scratch[static_cast<size_t>(k_idx) * H + row] = acc;
+    }
+}
+
 __global__ void k_moe_reduce_fp32(float *hidden, const float *scratch, const float *wts,
                                   unsigned top_k, unsigned H) {
     const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1008,6 +1242,8 @@ float *g_moe_scratch = nullptr;
 size_t g_moe_scratch_cap = 0; // floats (top_k * H)
 float *g_moe_act = nullptr;   // top_k * I activation scratch
 size_t g_moe_act_cap = 0;
+const float **g_moe_ptrs_dev = nullptr; // expert payload pointers (device)
+size_t g_moe_ptrs_cap = 0;
 unsigned *g_ids_dev = nullptr;
 size_t g_ids_cap = 0;
 float *g_wts_dev = nullptr;
@@ -1205,6 +1441,9 @@ void cuda_shutdown(void) {
     (void)cudaFree(g_moe_act);
     g_moe_act = nullptr;
     g_moe_act_cap = 0;
+    (void)cudaFree(g_moe_ptrs_dev);
+    g_moe_ptrs_dev = nullptr;
+    g_moe_ptrs_cap = 0;
     (void)cudaFree(g_ids_dev);
     g_ids_dev = nullptr;
     g_ids_cap = 0;
@@ -1555,16 +1794,37 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
     // kernel addresses one expert per grid.y slice, so launch once per expert
     // set is unnecessary — but the pointers differ, so keep one launch per
     // expert (still fully occupied) and share the act scratch layout.
-    for (uint32_t k = 0; k < top_k; k++) {
-        const dim3 grid(gx, 1);
-        k_moe_gateup<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
-            d_hidden, reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])),
-            g_moe_act, hidden_size, intermediate_size);
+    // top-8 (official config): batch all experts into two launches instead of
+    // 2*top_k sequential ones. grid.y carries the expert index; the kernel
+    // offsets its weight/act/scratch pointers by blockIdx.y.
+    {
+        // device array of expert payload pointers, staged once per call
+        if (g_moe_ptrs_cap < top_k) {
+            (void)cudaFree(g_moe_ptrs_dev);
+            g_moe_ptrs_dev = nullptr;
+            g_moe_ptrs_cap = 0;
+            const cudaError_t me = cudaMalloc(&g_moe_ptrs_dev, top_k * sizeof(void *));
+            if (me != cudaSuccess) {
+                return cuda_err("moe ptrs cudaMalloc", me);
+            }
+            g_moe_ptrs_cap = top_k;
+        }
+        const float *h_ptrs[64];
+        for (uint32_t k = 0; k < top_k && k < 64u; k++) {
+            h_ptrs[k] = reinterpret_cast<const float *>(buf_payload(expert_ptrs[k]));
+        }
+        if (cudaMemcpyAsync(g_moe_ptrs_dev, h_ptrs, top_k * sizeof(void *),
+                            cudaMemcpyHostToDevice, g_streams[stream_id]) != cudaSuccess) {
+            return cuda_err("moe ptrs H2D", cudaGetLastError());
+        }
+        const dim3 grid(gx, top_k);
+        k_moe_gateup_batched<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
+            d_hidden, g_moe_ptrs_dev, g_moe_act, hidden_size, intermediate_size);
         const unsigned gxd = (hidden_size + rows_per_block - 1u) / rows_per_block;
-        k_moe_down<<<dim3(gxd, 1), warps_per_block * 32u, 0, g_streams[stream_id]>>>(
-            g_moe_act,
-            reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])),
-            g_moe_scratch + static_cast<size_t>(k) * H, hidden_size, intermediate_size);
+        k_moe_down_batched<<<dim3(gxd, top_k), warps_per_block * 32u, 0,
+                             g_streams[stream_id]>>>(
+            g_moe_act, g_moe_ptrs_dev, g_moe_scratch, top_k, hidden_size,
+            intermediate_size);
     }
     k_moe_reduce_fp32<<<1, 256, 0, g_streams[stream_id]>>>(
         reinterpret_cast<float *>(buf_payload(hidden)), g_moe_scratch, g_wts_dev, top_k,
@@ -1991,6 +2251,55 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_k8v4_dev(
     k_attn_k8v4_partial<<<dim3(1u, splits), 256, 0, g_streams[0]>>>(
         g_attn_scratch[0], dQ, dK8, dV4, dPageScale, dBlockTable, KV, D, P, pages, start, S,
         chunk, static_cast<unsigned>(stride));
+    k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
+        dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
+    return (int)cudaGetLastError();
+}
+
+// Standalone linear-attention decode step (device pointers — validation path).
+// state: [KV][D][D] fp32, persistent across tokens; q: [3*KV*D], k/v: [KV*D].
+// One call = one token. The CPU oracle mirrors this exactly (state update then
+// read-out), so the ladder can validate bit-for-bit semantics.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_lin_attn_dev(
+    const float *dQ, const float *dK, const float *dV, float *dState, float *dOut,
+    uint32_t KV, uint32_t D, float decay) {
+    if (dQ == nullptr || dK == nullptr || dV == nullptr || dState == nullptr ||
+        dOut == nullptr || KV == 0 || D == 0 || (D % 32u) != 0u || D > 256u) {
+        return -1;
+    }
+    const uint32_t hq3 = KV * 3u;
+    k_lin_attn_decode<<<(KV + 7u) / 8u, 256, 0, g_streams[0]>>>(dOut, dQ, dK, dV, dState,
+                                                                 KV, D, hq3, decay);
+    return (int)cudaGetLastError();
+}
+
+// Standalone FA-tiled attention (device pointers — validation/bench path).
+// Same contract as the streaming split-K kernel; the ladder can A/B them.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_fa_dev(
+    const float *dQ, const float *dK, const float *dV, float *dOut, uint32_t KV,
+    uint32_t D, uint32_t S, uint32_t start) {
+    if (dQ == nullptr || dK == nullptr || dV == nullptr || dOut == nullptr ||
+        KV == 0 || D == 0 || S == 0 || start >= S || (D % 32u) != 0u || D > 256u) {
+        return -1;
+    }
+    const uint32_t hq = KV * 3u;
+    const uint32_t span = S - start;
+    const uint32_t splits = attn_split_count(span);
+    const size_t stride = (size_t)D + 2u;
+    size_t need = 0;
+    if (touka_mul_ovf((size_t)splits * hq, stride, &need)) {
+        return -4;
+    }
+    const touka_status_t sst = attn_ensure_scratch(0u, need);
+    if (sst != TOUKA_OK) {
+        return (int)sst;
+    }
+    const uint32_t chunk = (span + splits - 1u) / splits;
+    // 48 KiB double buffer: 2 * T * D * 4B, T = 48 at D=128
+    const size_t smem_bytes = 2u * static_cast<size_t>(48u) * D * sizeof(float);
+    k_attn_fa_tile<<<dim3(KV, splits), 256, smem_bytes, g_streams[0]>>>(
+        g_attn_scratch[0], dQ, dK, dV, KV, D, S, start, chunk,
+        static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
         dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();

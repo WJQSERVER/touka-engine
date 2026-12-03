@@ -59,6 +59,9 @@ def main():
     sh(f"build-cuda/touka_k8v4_test {plugin} 4096 8 128 16 5")
     sh(f"build-cuda/touka_k8v4_test {plugin} 131072 8 128 16 3")
 
+    # Official-geometry adaptations: linear attention, FA-tiled global, MoE 128/top-8
+    sh(f"build-cuda/touka_adapt_test {plugin}")
+
     print("\nT1/T2 validation: DONE", flush=True)
 
 
