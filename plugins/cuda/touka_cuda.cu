@@ -133,28 +133,35 @@ struct touka_pack_hdr {
 };
 static_assert(sizeof(touka_pack_hdr) == TOUKA_PACK_HDR_BYTES, "packed header must stay 64B");
 
-bool pack_hdr_read(const void *base, size_t bytes, touka_pack_hdr *out) {
-    if (base == nullptr || bytes < TOUKA_PACK_HDR_BYTES) {
+// The header lives in device memory, so it must be copied to the host before it
+// can be read. This is a 64-byte D2H on the synchronous null stream; the packed
+// buffer must be large enough to hold a header at all.
+bool pack_hdr_read_dev(const void *dev_base, size_t bytes, touka_pack_hdr *out) {
+    if (dev_base == nullptr || bytes < TOUKA_PACK_HDR_BYTES) {
         return false;
     }
-    const auto *h = reinterpret_cast<const touka_pack_hdr *>(base);
-    if (h->magic != TOUKA_PACK_MAGIC || h->version != TOUKA_PACK_VERSION ||
-        h->dtype != TOUKA_PACK_DTYPE_INT8) {
+    touka_pack_hdr h{};
+    if (cudaMemcpy(&h, dev_base, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
         return false;
     }
-    if (h->M == 0 || h->K == 0 || h->flags != 0) {
+    if (h.magic != TOUKA_PACK_MAGIC || h.version != TOUKA_PACK_VERSION ||
+        h.dtype != TOUKA_PACK_DTYPE_INT8) {
+        return false;
+    }
+    if (h.M == 0 || h.K == 0 || h.flags != 0) {
         return false;
     }
     size_t need = 0;
-    if (touka_mul_ovf(static_cast<size_t>(h->M), h->K, &need) ||
-        h->data_off + need > bytes) {
+    if (touka_mul_ovf(static_cast<size_t>(h.M), h.K, &need) ||
+        h.data_off + need > bytes) {
         return false;
     }
     size_t scale_bytes = 0;
-    if (touka_mul_ovf(static_cast<size_t>(h->M), sizeof(float), &scale_bytes) ||
-        h->scale_off + scale_bytes > bytes) {
+    if (touka_mul_ovf(static_cast<size_t>(h.M), sizeof(float), &scale_bytes) ||
+        h.scale_off + scale_bytes > bytes) {
         return false;
     }
+    *out = h;
     return true;
 }
 
@@ -1397,7 +1404,7 @@ touka_status_t cuda_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_bu
     // of 16 for the int4-word loop; anything else falls back to fp32.
     const void *wp = buf_payload(w_packed);
     touka_pack_hdr ph{};
-    if (pack_hdr_read(wp, w_bytes, &ph) && ph.M == M && ph.K == K && (K & 15u) == 0u) {
+    if (pack_hdr_read_dev(wp, w_bytes, &ph) && ph.M == M && ph.K == K && (K & 15u) == 0u) {
         const size_t w8_bytes = static_cast<size_t>(M) * K;
         if (g_prefill_w8_cap < w8_bytes) {
             (void)cudaFree(g_prefill_w8);
@@ -1606,7 +1613,7 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
     // fp32 buffers fall through to the fp16 HMMA path unchanged.
     const void *wp = buf_payload(w_packed);
     touka_pack_hdr ph{};
-    if (pack_hdr_read(wp, w_buf_bytes, &ph) && ph.M == M && ph.K == K) {
+    if (pack_hdr_read_dev(wp, w_buf_bytes, &ph) && ph.M == M && ph.K == K) {
         const unsigned bm = (M + IMMA_BM - 1u) / IMMA_BM;
         const unsigned bn = (N + IMMA_BN - 1u) / IMMA_BN;
         const size_t w8_bytes = static_cast<size_t>(M) * K;
