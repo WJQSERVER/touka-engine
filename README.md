@@ -37,7 +37,7 @@ Windows：从 [LLVM 23.1.0 release](https://github.com/llvm/llvm-project/release
 | Phase | 内容 | 状态 |
 |---|---|---|
 | 1 | C23 底座、PAL、lamq-loader、CPU 后端（REFERENCE/NATIVE）、tokenizer、格式规范 DRAFT、CI | ✅ 底座完成；W2 算子 oracle 4/5 落地（l18 待真实格式）+ 全链路冒烟 |
-| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | 🚧 插件基建 + fp32 gemv **T4 实测 ALL GREEN**（A3 对拍 6.7e-06，naive 基线 6.5 GFLOP/s）；IMMA/量化内核待落地 |
+| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | 🚧 fp32 全算子 **T4 ALL GREEN 5/5**（gemv 6.7e-06 / gemm 9.5e-06 / attn 1.5e-08 / moe 2.5e-05；naive 基线 gemv 6.3、gemm 47.9 GFLOP/s）；IMMA/量化内核待落地（依赖 DRAFT 量化布局 §5） |
 | 3 | Vulkan 后端（4 × SPIR-V，#embed 内嵌）、防 Swap pager、kslot 调度 | ⏳ |
 | 4 | DSpark、OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、CLI 完整化 | ⏳ |
 
