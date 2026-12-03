@@ -320,69 +320,38 @@ __global__ void k_gemm_imma_native(const signed char *A, const signed char *B, f
     }
 }
 
-// Standalone INT8 IMMA GEMM entry (validation only — the vtable ABI stays frozen;
-// the real loader will call the equivalent packed-weight path once the quant
-// format lands in docs/model-format.md).
-// Layouts mirror the oracle: A is M*K int8 row-major, B is N*K int8 row-major,
-// C is N*M float row-major. Args are HOST pointers; device staging is internal.
-extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
-    const signed char *A, const signed char *B, float *out, unsigned M, unsigned N, unsigned K) {
-    if (A == nullptr || B == nullptr || out == nullptr || M == 0 || N == 0 || K == 0) {
-        return -1;
+// ---- INT8 DP4A GEMV (decode path) ------------------------------------------------------
+// Memory-bound single-token GEMV: one row per warp, 32 lanes strided over int32
+// words; __dp4a does 4 int8 MACs/cycle/lane. This is the decode-time kernel
+// shape (llama.cpp's mmvq); tensor cores only pay off for batched prefill.
+__global__ void k_gemv_int8_dp4a(const int8_t *__restrict__ w, const int8_t *__restrict__ x,
+                                 float *__restrict__ out, uint32_t M, uint32_t K) {
+    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= M) {
+        return;
     }
-    const size_t a_elems = (size_t)M * K;
-    const size_t b_elems = (size_t)N * K;
-    const size_t c_elems = (size_t)M * N;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t words = K >> 2;               // K multiple of 4 (enforced host-side)
+    const int4 *w4 = reinterpret_cast<const int4 *>(w + (size_t)row * K);
+    const int4 *x4 = reinterpret_cast<const int4 *>(x);
 
-    signed char *dA = nullptr;
-    signed char *dB = nullptr;
-    float *dC = nullptr;
-    cudaError_t e = cudaMalloc(&dA, a_elems);
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
+    int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+    for (uint32_t i = lane; i < words; i += 32) {
+        const int4 wv = w4[i];
+        const int4 xv = x4[i];
+        acc0 = __dp4a(wv.x, xv.x, acc0);
+        acc1 = __dp4a(wv.y, xv.y, acc1);
+        acc2 = __dp4a(wv.z, xv.z, acc2);
+        acc3 = __dp4a(wv.w, xv.w, acc3);
     }
-    e = cudaMalloc(&dB, b_elems);
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
+    int acc = (acc0 + acc1) + (acc2 + acc3);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
     }
-    e = cudaMalloc(&dC, c_elems * sizeof(float));
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
+    if (lane == 0) {
+        out[row] = (float)acc; // scale application happens at dequant (quant format TBD)
     }
-    e = cudaMemcpy(dA, A, a_elems, cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
-    }
-    e = cudaMemcpy(dB, B, b_elems, cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
-    }
-    {
-        const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
-#if defined(TOUKA_IMMA_NATIVE) && TOUKA_IMMA_NATIVE
-        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K); // fp16-convert fallback (validated)
-#else
-        k_gemm_imma_native<<<grid, 256>>>(dA, dB, dC, M, N, K); // native sm_75 IMMA
-#endif
-        e = cudaDeviceSynchronize();
-    }
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
-    }
-    e = cudaMemcpy(out, dC, c_elems * sizeof(float), cudaMemcpyDeviceToHost);
-    if (e != cudaSuccess) {
-        goto cleanup_fail;
-    }
-    cudaFree(dA);
-    cudaFree(dB);
-    cudaFree(dC);
-    return 0;
-
-cleanup_fail:
-    cudaFree(dA);
-    cudaFree(dB);
-    cudaFree(dC);
-    return (int)e;
 }
 
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
@@ -998,6 +967,96 @@ const touka_tensor_ops_t g_cuda_ops = {
 };
 
 } // namespace
+
+// Standalone INT8 DP4A GEMV entry (device pointers — validation/bench path).
+// Layouts mirror the oracle: A is M*K int8 row-major, x is K int8, out is M floats.
+// Stream 0 is used; callers stage data via the plugin's buf_alloc/h2d first.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemv_int8_dev(
+    const signed char *dA, const signed char *dX, float *dOut, uint32_t M, uint32_t K) {
+    if (dA == nullptr || dX == nullptr || dOut == nullptr || M == 0 || K == 0 || (K & 3u) != 0) {
+        return -1;
+    }
+    const dim3 grid((M + 7) / 8);          // 8 rows per block
+    const dim3 block(32, 8);               // 256 threads
+    k_gemv_int8_dp4a<<<grid, block, 0, g_streams[0]>>>(dA, dX, dOut, M, K);
+    const cudaError_t e = cudaGetLastError();
+    return (int)e;
+}
+
+// Raw device pointer of a buffer's payload (base + 64B header). Bench/debug only.
+extern "C" TOUKA_PLUGIN_EXPORT void *touka_tensor_buf_payload(void *buf) {
+    struct touka_buf_s *b = (struct touka_buf_s *)buf;
+    if (b == nullptr || b->magic != TOUKA_CUDA_BUF_MAGIC) {
+        return nullptr;
+    }
+    return buf_payload((touka_buf_t)b);
+}
+
+// Standalone INT8 IMMA GEMM entry (validation only — the vtable ABI stays frozen;
+// the real loader will call the equivalent packed-weight path once the quant
+// format lands in docs/model-format.md).
+// Layouts mirror the oracle: A is M*K int8 row-major, B is N*K int8 row-major,
+// C is N*M float row-major. Args are HOST pointers; device staging is internal.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
+    const signed char *A, const signed char *B, float *out, unsigned M, unsigned N, unsigned K) {
+    if (A == nullptr || B == nullptr || out == nullptr || M == 0 || N == 0 || K == 0) {
+        return -1;
+    }
+    const size_t a_elems = (size_t)M * K;
+    const size_t b_elems = (size_t)N * K;
+    const size_t c_elems = (size_t)M * N;
+
+    signed char *dA = nullptr;
+    signed char *dB = nullptr;
+    float *dC = nullptr;
+    cudaError_t e = cudaMalloc(&dA, a_elems);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMalloc(&dB, b_elems);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMalloc(&dC, c_elems * sizeof(float));
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMemcpy(dA, A, a_elems, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMemcpy(dB, B, b_elems, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    {
+        const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
+#if defined(TOUKA_IMMA_NATIVE) && TOUKA_IMMA_NATIVE
+        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K); // fp16-convert fallback (validated)
+#else
+        k_gemm_imma_native<<<grid, 256>>>(dA, dB, dC, M, N, K); // native sm_75 IMMA
+#endif
+        e = cudaDeviceSynchronize();
+    }
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    e = cudaMemcpy(out, dC, c_elems * sizeof(float), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess) {
+        goto cleanup_fail;
+    }
+    cudaFree(dA);
+    cudaFree(dB);
+    cudaFree(dC);
+    return 0;
+
+cleanup_fail:
+    cudaFree(dA);
+    cudaFree(dB);
+    cudaFree(dC);
+    return (int)e;
+}
+
 
 extern "C" TOUKA_PLUGIN_EXPORT const touka_tensor_ops_t *touka_tensor_plugin(void) {
     return &g_cuda_ops;
