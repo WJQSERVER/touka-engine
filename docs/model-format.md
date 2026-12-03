@@ -33,7 +33,7 @@
 | `format_version` | integer | ≥ 1，≤ 2^32-1；加载器拒绝未知大版本 |
 | `files[].path` | string | **必须**是相对路径：非空、无反斜杠、无 `..` 组件、无空组件、无控制字符、非绝对路径、无盘符（安全策略见 `touka_repo_path_is_safe`，违反即 `TOUKA_ERR_INVALID_ARG`） |
 | `files[].bytes` | integer | 文件字节大小；加载器与实际映射大小强校验（不匹配 → `TOUKA_ERR_FORMAT`） |
-| `files[].sha256` | string | 可选（DRAFT 阶段仅透传）；Phase 1 W2 起强制全量校验 |
+| `files[].sha256` | string | 可选：非空则加载器全量校验（不匹配 → `TOUKA_ERR_FORMAT`）；留空跳过（超大 cold.bin 可留空，后续按页校验） |
 
 ## 3. safetensors 约定
 
@@ -67,7 +67,7 @@
 | 路径安全（§2） | 逐 file | `TOUKA_ERR_INVALID_ARG` |
 | 映射大小 vs `bytes` | 逐 file | `TOUKA_ERR_FORMAT` |
 | safetensors 头/偏移/形状一致性 | 逐 tensor | `TOUKA_ERR_FORMAT` |
-| sha256 全量校验 | Phase 1 W2 | `TOUKA_ERR_FORMAT` |
+| sha256 全量校验（sha256 字段非空时） | 逐 file | `TOUKA_ERR_FORMAT` |
 
 ## 7. 布局描述符（实现说明）
 

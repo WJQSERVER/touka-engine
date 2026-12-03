@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Deterministic fake LAMQ repo writer (see include/touka/fake_model.h).
 #include "touka/fake_model.h"
+#include "touka/sha256.h"
 #include "touka/status.h"
 #include "touka/tmpdir.h"
 #include <stdint.h>
@@ -73,20 +74,26 @@ touka_status_t touka_fake_model_write(const char *dir) {
     }
     memcpy(blob + 8, header, hdr_len);
     fill_data(blob + 8 + hdr_len);
+    const size_t st_bytes = (size_t)(8 + hdr_len + FAKE_DATA_BYTES);
+
+    // Embed the real digest so loader checksum verification is exercised.
+    uint8_t digest[32];
+    char sha_hex[65];
+    touka_sha256_buffer(blob, st_bytes, digest);
+    touka_sha256_hex(digest, sha_hex);
 
     char jbuf[512];
     int n = snprintf(jbuf, sizeof(jbuf),
                      "{\"format_version\":1,\"files\":[{\"path\":\"weights.safetensors\","
-                     "\"bytes\":%llu,\"sha256\":\"fake-no-checksum\"}]}",
-                     (unsigned long long)total);
+                     "\"bytes\":%llu,\"sha256\":\"%s\"}]}",
+                     (unsigned long long)total, sha_hex);
     if (n < 0 || (size_t)n >= sizeof(jbuf)) {
         free(blob);
         return TOUKA_ERR_RANGE;
     }
 
     const touka_status_t st1 = write_file(dir, "split.json", jbuf, (size_t)n);
-    const touka_status_t st2 =
-        write_file(dir, "weights.safetensors", blob, (size_t)(8 + hdr_len + FAKE_DATA_BYTES));
+    const touka_status_t st2 = write_file(dir, "weights.safetensors", blob, st_bytes);
     free(blob);
     if (st1 != TOUKA_OK) return st1;
     return st2;

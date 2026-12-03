@@ -55,7 +55,16 @@ static int test_open_fake_repo(void) {
     const touka_repo_file_t *f = touka_repo_file_at(repo, 0);
     CHECK(f != nullptr);
     CHECK(strcmp(f->rel_path, "weights.safetensors") == 0);
-    CHECK(strcmp(f->sha256, "fake-no-checksum") == 0);
+    // digest is now a real 64-char lowercase hex sha256
+    CHECK(strlen(f->sha256) == 64);
+    bool hex_ok = true;
+    for (size_t i = 0; i < 64; i++) {
+        const char c = f->sha256[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            hex_ok = false;
+        }
+    }
+    CHECK(hex_ok);
     CHECK(f->bytes > 0);
     CHECK(f->map_addr != nullptr);
     CHECK(f->map_len == f->bytes);
@@ -116,6 +125,33 @@ static void test_reject_traversal(void) {
     CHECK(touka_testutil_remove_dir(dir) == TOUKA_OK);
 }
 
+static void test_reject_checksum_mismatch(void) {
+    char dir[256];
+    CHECK(touka_testutil_unique_dir("corrupt", dir, sizeof(dir)) == TOUKA_OK);
+    CHECK(touka_fake_model_write(dir) == TOUKA_OK);
+
+    // Flip one payload byte of the safetensors file → digest no longer matches.
+    char path[512];
+    snprintf(path, sizeof(path), "%s/weights.safetensors", dir);
+    FILE *fp = fopen(path, "r+b");
+    if (fp == nullptr) {
+        CHECK(false);
+        return;
+    }
+    CHECK(fseek(fp, -1, SEEK_END) == 0);
+    const unsigned char flipped = 0xFFu ^ 0x00u;
+    CHECK(fwrite(&flipped, 1, 1, fp) == 1); // last byte was 63 (U8 pattern), not 0xFF
+    CHECK(fclose(fp) == 0);
+
+    touka_repo_t *repo = nullptr;
+    CHECK(touka_repo_open(dir, &repo) == TOUKA_ERR_FORMAT);
+    CHECK(repo == nullptr);
+
+    CHECK(remove_in(dir, "split.json") == TOUKA_OK);
+    CHECK(remove_in(dir, "weights.safetensors") == TOUKA_OK);
+    CHECK(touka_testutil_remove_dir(dir) == TOUKA_OK);
+}
+
 static void test_reject_garbage(void) {
     char dir[256];
     CHECK(touka_testutil_unique_dir("garbage", dir, sizeof(dir)) == TOUKA_OK);
@@ -138,6 +174,7 @@ int main(void) {
         return 1;
     }
     test_reject_traversal();
+    test_reject_checksum_mismatch();
     test_reject_garbage();
     CHECK_REPORT();
 }

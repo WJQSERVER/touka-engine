@@ -5,7 +5,8 @@ add_library(touka_util STATIC
     util/metrics.c
     util/status.c
     util/version.c
-    util/budget.c)
+    util/budget.c
+    util/sha256.c)
 target_include_directories(touka_util PUBLIC ${TOUKA_INCLUDE_DIR})
 target_link_libraries(touka_util PUBLIC touka_pal)
 
@@ -32,6 +33,7 @@ add_library(touka_testutil STATIC
     testutil/fake_model.c
     testutil/tmpdir.c)
 target_include_directories(touka_testutil PUBLIC ${TOUKA_INCLUDE_DIR})
+target_link_libraries(touka_testutil PUBLIC touka_util)
 
 add_executable(touka app/main.c)
 target_link_libraries(touka PRIVATE touka_loader touka_util touka_pal)

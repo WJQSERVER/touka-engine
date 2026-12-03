@@ -4,6 +4,7 @@
 #include "touka/json_scan.h"
 #include "touka/log.h"
 #include "touka/pal.h"
+#include "touka/sha256.h"
 #include <stdckdint.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -336,6 +337,21 @@ static touka_status_t parse_files_array(touka_repo_t *repo, const char *dir,
                        (unsigned long long)fbytes, mlen);
             touka_pal_map_release(addr, mlen);
             return TOUKA_ERR_FORMAT;
+        }
+        if (sha[0] != '\0') {
+            // Full-file checksum (docs/model-format.md §6): mandatory whenever the
+            // manifest declares a digest; empty sha256 = skip (multi-GB cold.bin
+            // may opt out and verify per-page later).
+            uint8_t digest[32];
+            char got[65];
+            touka_sha256_buffer(addr, mlen, digest);
+            touka_sha256_hex(digest, got);
+            if (strcmp(got, sha) != 0) {
+                TOUKA_LOGE("split.json: sha256 mismatch for \"%s\": want %.16s… got %.16s…", rel,
+                           sha, got);
+                touka_pal_map_release(addr, mlen);
+                return TOUKA_ERR_FORMAT;
+            }
         }
 
         touka_repo_file_t *f = &repo->files[repo->file_count];
