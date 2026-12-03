@@ -843,7 +843,10 @@ static touka_status_t moe_ensure_scratch(uint32_t hidden_size, uint32_t intermed
         if (g_moe.wts == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
-        g_moe.ids_map = g_moe.ids ? ((struct touka_buf_s *)g_moe.ids)->host_map : nullptr;
+        // SSBO bindings carry TOUKA_VK_HDR_BYTES offset; the mapped view must
+        // point at the payload, not the raw host_map base.
+        g_moe.ids_map = (void *)((unsigned char *)((struct touka_buf_s *)g_moe.ids)->host_map +
+                                 TOUKA_VK_HDR_BYTES);
         g_moe.top_k_cap = top_k;
     }
     return TOUKA_OK;
