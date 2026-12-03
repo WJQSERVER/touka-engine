@@ -44,26 +44,44 @@ option(TOUKA_BUILD_VK "Build the built-in Vulkan backend (needs the Vulkan SDK)"
 if(TOUKA_BUILD_VK AND NOT TOUKA_PLUGIN_ONLY)
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)
-        # SPIR-V: glslc → .spv into the build tree, then C23 #embed into the
-        # backend (charter §2.2 — single-binary, zero external shader files).
+        # SPIR-V: glslc → .spv into src/backends/vk/generated/, then C23 #embed
+        # (clang's #embed resolves relative to the including file)
         find_program(GLSLC_EXECUTABLE glslc)
         set(TOUKA_VK_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/backends/vk/generated)
+        set(TOUKA_VK_SHADERS
+            trellis_gemv
+            prefill_gemm
+            attn_gqa3
+            moe_router
+            moe_act
+            moe_reduce)
         file(MAKE_DIRECTORY ${TOUKA_VK_GEN_DIR})
-        add_custom_command(
-            OUTPUT ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv
-            COMMAND ${GLSLC_EXECUTABLE} --target-spv=spv1.5
-                    ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/trellis_gemv.comp
-                    -o ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/trellis_gemv.comp
-            COMMENT "glslc: trellis_gemv.comp -> generated/trellis_gemv.spv")
-        add_custom_target(vk_shaders DEPENDS ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv)
+        foreach(_shader ${TOUKA_VK_SHADERS})
+            add_custom_command(
+                OUTPUT ${TOUKA_VK_GEN_DIR}/${_shader}.spv
+                COMMAND ${GLSLC_EXECUTABLE} --target-spv=spv1.5
+                        ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/${_shader}.comp
+                        -o ${TOUKA_VK_GEN_DIR}/${_shader}.spv
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/${_shader}.comp
+                COMMENT "glslc: ${_shader}.comp -> generated/${_shader}.spv")
+        endforeach()
+        add_custom_target(vk_shaders
+            DEPENDS ${TOUKA_VK_GEN_DIR}/trellis_gemv.spv
+                    ${TOUKA_VK_GEN_DIR}/prefill_gemm.spv
+                    ${TOUKA_VK_GEN_DIR}/attn_gqa3.spv
+                    ${TOUKA_VK_GEN_DIR}/moe_router.spv
+                    ${TOUKA_VK_GEN_DIR}/moe_act.spv
+                    ${TOUKA_VK_GEN_DIR}/moe_reduce.spv)
 
         add_library(touka_vk STATIC backends/vk/vk_backend.c)
         add_dependencies(touka_vk vk_shaders)
-        target_include_directories(touka_vk PUBLIC ${TOUKA_INCLUDE_DIR} PRIVATE ${TOUKA_VK_GEN_DIR})
+        target_include_directories(touka_vk PUBLIC ${TOUKA_INCLUDE_DIR})
         target_link_libraries(touka_vk PUBLIC touka_pal touka_util Vulkan::Vulkan)
         if(GLSLC_EXECUTABLE)
-            target_compile_definitions(touka_vk PRIVATE TOUKA_VK_HAS_GEMV_SHADER=1)
+            target_compile_definitions(touka_vk PRIVATE TOUKA_VK_HAS_GEMV_SHADER=1
+                                        TOUKA_VK_HAS_GEMM_SHADER=1
+                                        TOUKA_VK_HAS_ATTN_SHADER=1
+                                        TOUKA_VK_HAS_MOE_SHADER=1)
         else()
             message(STATUS "glslc not found — vk compute kernels disabled (transfer-only backend)")
         endif()

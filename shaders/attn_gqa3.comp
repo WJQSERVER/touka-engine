@@ -1,0 +1,62 @@
+#version 450
+// touka-engine — GQA-3 decode attention (fp32 oracle semantics): one invocation
+// per query head; kv head = h / 3; sliding window unless start == 0 covers all.
+// scores = dot(q,k)/sqrt(D), stable softmax, out = sum p_t * v_t.
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float q_buf[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float k_buf[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float v_buf[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint hd;    // head count *for kv heads* (query heads = 3x)
+    uint dim;   // head dim
+    uint seq;   // sequence length (kv cache length)
+    uint start; // first attended token (0 for global layers)
+} pc;
+
+void main() {
+    const uint h = gl_GlobalInvocationID.x;
+    if (h >= pc.hd * 3u) {
+        return;
+    }
+    const uint kvh = h / 3u;
+    const uint D = pc.dim;
+    const float scale = inversesqrt(float(D));
+    const uint sbase = kvh * pc.seq * D;
+    const uint qbase = h * D;
+
+    float smax = -3.4e38;
+    for (uint t = pc.start; t < pc.seq; ++t) {
+        float acc = 0.0;
+        const uint kbase = sbase + t * D;
+        for (uint j = 0u; j < D; ++j) {
+            acc += q_buf[qbase + j] * k_buf[kbase + j];
+        }
+        smax = max(smax, acc * scale);
+    }
+    float sum = 0.0;
+    for (uint t = pc.start; t < pc.seq; ++t) {
+        float acc = 0.0;
+        const uint kbase = sbase + t * D;
+        for (uint j = 0u; j < D; ++j) {
+            acc += q_buf[qbase + j] * k_buf[kbase + j];
+        }
+        sum += exp(acc * scale - smax);
+    }
+    const float inv = 1.0 / sum;
+    const uint obase = h * D;
+    for (uint j = 0u; j < D; ++j) {
+        float acc = 0.0;
+        for (uint t = pc.start; t < pc.seq; ++t) {
+            float s = 0.0;
+            const uint kbase = sbase + t * D;
+            for (uint d = 0u; d < D; ++d) {
+                s += q_buf[qbase + d] * k_buf[kbase + d];
+            }
+            acc += exp(s * scale - smax) * inv * v_buf[kbase + j];
+        }
+        out_buf[obase + j] = acc;
+    }
+}

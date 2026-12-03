@@ -1,0 +1,30 @@
+#version 450
+// touka-engine — prefill GEMM (fp32 oracle semantics): out[n*M+m] = sum_k x[n][k] * W[m][k].
+// Sequential accumulation per invocation; one invocation per output element.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) writeonly buffer OutBuf { float out_buf[]; };
+layout(std430, binding = 1) readonly buffer WBuf { float w_buf[]; };
+layout(std430, binding = 2) readonly buffer XBuf { float x_buf[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M; // output features per token
+    uint N; // token count
+    uint K; // reduction depth
+} pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.N * pc.M) {
+        return;
+    }
+    const uint n = idx / pc.M;
+    const uint m = idx - n * pc.M;
+    const uint kbase = m * pc.K;
+    const uint xbase = n * pc.K;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.K; ++k) {
+        acc += x_buf[xbase + k] * w_buf[kbase + k];
+    }
+    out_buf[idx] = acc;
+}

@@ -1,0 +1,28 @@
+#version 450
+// touka-engine — fused MoE, part 3/3 (fixed): acc[j] += w_k * dot(W_down[j], act).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer ExpertBuf { float ebuf[]; };
+layout(std430, binding = 1) readonly buffer ActBuf { float act[]; };
+layout(std430, binding = 2) buffer AccBuf { float accbuf[]; };
+layout(std430, binding = 3) readonly buffer WtsBuf { float wts[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint H; // hidden size
+    uint I; // intermediate size
+    uint k; // expert slot within the top-k selection
+} pc;
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= pc.H) {
+        return;
+    }
+    const uint w_down = 2u * pc.H * pc.I; // expert payload layout: gate | up | down
+    const uint base = w_down + j * pc.I;
+    float acc = 0.0;
+    for (uint i = 0u; i < pc.I; ++i) {
+        acc += ebuf[base + i] * act[i];
+    }
+    accbuf[j] += wts[pc.k] * acc;
+}

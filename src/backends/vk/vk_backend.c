@@ -76,7 +76,7 @@ static touka_status_t vk_err(const char *what, VkResult r) {
 
 static touka_buf_t vk_buf_alloc(size_t bytes, uint32_t usage_flags);
 static void vk_buf_free(touka_buf_t buf);
-static void gemv_teardown(void); // defined with the compute machinery (P3-2)
+static void vk_kernels_teardown(void);
 static touka_status_t stream_flush(uint32_t stream);
 
 // ---- device & memory selection ------------------------------------------------------
@@ -283,7 +283,7 @@ static void vk_shutdown(void) {
         TOUKA_LOGW("vk backend shutdown with %zu live buffer(s)", g.live_bufs);
     }
     vkFreeCommandBuffers(g.device, g.pool_transfer, TOUKA_VK_MAX_STREAMS, g.cmd);
-    gemv_teardown();
+    vk_kernels_teardown();
     vkDestroyCommandPool(g.device, g.pool_transfer, nullptr);
     vkDestroyDevice(g.device, nullptr);
     vkDestroyInstance(g.instance, nullptr);
@@ -676,110 +676,353 @@ static void vk_pinned_free(void *ptr) {
 //
 // SPIR-V modules are C23-#embed'ed at build time (glslc → .spv, charter §2.2):
 // the backend binary carries its shaders, zero external files at runtime.
+// All kernels share one descriptor pool and one dispatch path; barrier calls
+// keep compute/transfer stages ordered (the batched-stream model has no
+// implicit ordering across recorded commands).
 
-#if TOUKA_VK_HAS_GEMV_SHADER
-// Note: clang's quoted #embed resolves relative to the INCLUDING file only —
-// it does not search -I paths. The SPIR-V is therefore generated into
-// src/backends/vk/generated/ (gitignored) next to this source file.
-alignas(32) static const unsigned char spv_trellis_gemv[] = {
-#embed "generated/trellis_gemv.spv"
-};
-static_assert(sizeof(spv_trellis_gemv) > 64,
-              "embedded SPIR-V is empty — #embed did not resolve the shader file");
-
-static struct {
-    bool ready;
+typedef struct {
+    const unsigned char *spv;
+    size_t spv_size;
+    uint32_t binding_count;
+    uint32_t push_size;
     VkShaderModule module;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
-    VkDescriptorPool desc_pool;
-} g_gemv;
+} vk_kernel_t;
 
-static void gemv_teardown(void) {
-    if (!g_gemv.ready) {
-        return;
+typedef struct {
+    float *act;      // intermediate_size floats (per MoE expert invocation)
+    float *acc;      // hidden_size floats (MoE output accumulator)
+    float *wts;      // top_k floats (router weights)
+    uint32_t *ids;   // top_k uint32 (host-visible)
+    void *ids_map;   // pinned map of ids buffer
+    size_t act_cap, acc_cap;
+    uint32_t top_k_cap;
+} vk_moe_scratch_t;
+
+static vk_moe_scratch_t g_moe = {0};
+
+static touka_buf_t moe_scratch_alloc(size_t bytes, bool host_visible, void **out_map) {
+    touka_buf_t b = vk_buf_alloc(bytes, TOUKA_BUF_USAGE_STORAGE | TOUKA_BUF_USAGE_TRANSFER_DST |
+                                     TOUKA_BUF_USAGE_TRANSFER_SRC |
+                                     (host_visible ? TOUKA_BUF_USAGE_HOST_VISIBLE : 0));
+    if (host_visible && b != nullptr) {
+        *out_map = ((struct touka_buf_s *)b)->host_map;
+        return b;
     }
-    vkDestroyDescriptorPool(g.device, g_gemv.desc_pool, nullptr);
-    vkDestroyPipeline(g.device, g_gemv.pipeline, nullptr);
-    vkDestroyPipelineLayout(g.device, g_gemv.pipeline_layout, nullptr);
-    vkDestroyDescriptorSetLayout(g.device, g_gemv.set_layout, nullptr);
-    vkDestroyShaderModule(g.device, g_gemv.module, nullptr);
-    memset(&g_gemv, 0, sizeof(g_gemv));
+    if (host_visible) {
+        return nullptr;
+    }
+    *out_map = nullptr;
+    return b;
 }
 
-static touka_status_t gemv_pipeline_init(void) {    if (g_gemv.ready) {
+static touka_status_t moe_ensure_scratch(uint32_t hidden_size, uint32_t intermediate_size,
+                                         uint32_t top_k) {
+    if (g_moe.act_cap < intermediate_size) {
+        if (g_moe.act != nullptr) {
+            vk_buf_free((touka_buf_t)g_moe.act);
+            g_moe.act = nullptr;
+        }
+        void *map = nullptr;
+        g_moe.act = (float *)moe_scratch_alloc(intermediate_size * sizeof(float), false, &map);
+        if (g_moe.act == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        g_moe.act_cap = intermediate_size;
+    }
+    if (g_moe.acc_cap < hidden_size) {
+        if (g_moe.acc != nullptr) {
+            vk_buf_free((touka_buf_t)g_moe.acc);
+            g_moe.acc = nullptr;
+        }
+        void *map = nullptr;
+        g_moe.acc = (float *)moe_scratch_alloc(hidden_size * sizeof(float), false, &map);
+        if (g_moe.acc == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        g_moe.acc_cap = hidden_size;
+    }
+    if (g_moe.top_k_cap < top_k) {
+        if (g_moe.ids != nullptr) {
+            vk_buf_free((touka_buf_t)g_moe.ids);
+            g_moe.ids = nullptr;
+            g_moe.ids_map = nullptr;
+        }
+        if (g_moe.wts != nullptr) {
+            vk_buf_free((touka_buf_t)g_moe.wts);
+            g_moe.wts = nullptr;
+        }
+        void *map = nullptr;
+        g_moe.ids = (uint32_t *)moe_scratch_alloc(top_k * sizeof(uint32_t), true, &map);
+        if (g_moe.ids == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        map = nullptr;
+        g_moe.wts = (float *)moe_scratch_alloc(top_k * sizeof(float), false, &map);
+        if (g_moe.wts == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        g_moe.ids_map = g_moe.ids ? ((struct touka_buf_s *)g_moe.ids)->host_map : nullptr;
+        g_moe.top_k_cap = top_k;
+    }
+    return TOUKA_OK;
+}
+
+// Shared descriptor pool for every kernel.
+static VkDescriptorPool g_desc_pool = VK_NULL_HANDLE;
+
+static touka_status_t desc_pool_get(void) {
+    if (g_desc_pool != VK_NULL_HANDLE) {
         return TOUKA_OK;
+    }
+    const VkDescriptorPoolSize pool_size = {
+        .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 4u * 256u,
+    };
+    const VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 256,
+        .poolSizeCount = 1,
+        .pPoolSizes = &pool_size,
+    };
+    const VkResult r = vkCreateDescriptorPool(g.device, &dpci, nullptr, &g_desc_pool);
+    return r != VK_SUCCESS ? vk_err("vkCreateDescriptorPool", r) : TOUKA_OK;
+}
+
+// Cross-stage memory dependency for the batched stream model.
+static void stream_barrier(uint32_t stream, VkAccessFlags src_access, VkAccessFlags dst_access,
+                           VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    const VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = src_access,
+        .dstAccessMask = dst_access,
+    };
+    vkCmdPipelineBarrier(g.cmd[stream], src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+static touka_status_t kernel_dispatch(vk_kernel_t *k, const VkBuffer *bufs, uint32_t n_bufs,
+                                      const void *push, uint32_t push_size, uint32_t grid_x,
+                                      uint32_t stream_id) {
+    touka_status_t st = desc_pool_get();
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    VkDescriptorSet set = nullptr;
+    const VkDescriptorSetAllocateInfo dai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = g_desc_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &k->set_layout,
+    };
+    VkResult r = vkAllocateDescriptorSets(g.device, &dai, &set);
+    if (r == VK_ERROR_OUT_OF_POOL_MEMORY) {
+        vkResetDescriptorPool(g.device, g_desc_pool, 0);
+        r = vkAllocateDescriptorSets(g.device, &dai, &set);
+    }
+    if (r != VK_SUCCESS) {
+        return vk_err("vkAllocateDescriptorSets", r);
+    }
+    VkDescriptorBufferInfo infos[8];
+    VkWriteDescriptorSet writes[8];
+    for (uint32_t i = 0; i < n_bufs; i++) {
+        infos[i] = (VkDescriptorBufferInfo){.buffer = bufs[i],
+                                            .offset = TOUKA_VK_HDR_BYTES,
+                                            .range = VK_WHOLE_SIZE};
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &infos[i]};
+    }
+    vkUpdateDescriptorSets(g.device, n_bufs, writes, 0, nullptr);
+
+    st = stream_begin(stream_id);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    vkCmdBindPipeline(g.cmd[stream_id], VK_PIPELINE_BIND_POINT_COMPUTE, k->pipeline);
+    vkCmdBindDescriptorSets(g.cmd[stream_id], VK_PIPELINE_BIND_POINT_COMPUTE, k->pipeline_layout,
+                            0, 1, &set, 0, nullptr);
+    if (push != nullptr && push_size > 0) {
+        vkCmdPushConstants(g.cmd[stream_id], k->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           push_size, push);
+    }
+    vkCmdDispatch(g.cmd[stream_id], grid_x, 1, 1);
+    return TOUKA_OK;
+}
+
+static touka_status_t kernel_init(vk_kernel_t *k, const unsigned char *spv, size_t spv_size,
+                                  uint32_t n_bindings, uint32_t push_size) {
+    if (k->pipeline != VK_NULL_HANDLE) {
+        return TOUKA_OK; // already ready
     }
     const VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = sizeof(spv_trellis_gemv),
-        .pCode = (const uint32_t *)spv_trellis_gemv,
+        .codeSize = spv_size,
+        .pCode = (const uint32_t *)spv,
     };
-    VkResult r = vkCreateShaderModule(g.device, &smci, nullptr, &g_gemv.module);
+    VkResult r = vkCreateShaderModule(g.device, &smci, nullptr, &k->module);
     if (r != VK_SUCCESS) {
-        return vk_err("vkCreateShaderModule(gemv)", r);
+        return vk_err("vkCreateShaderModule", r);
     }
-    const VkDescriptorSetLayoutBinding bindings[3] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    };
+    VkDescriptorSetLayoutBinding binds[8];
+    for (uint32_t i = 0; i < n_bindings; i++) {
+        binds[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .pImmutableSamplers = nullptr,
+        };
+    }
     const VkDescriptorSetLayoutCreateInfo slci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 3,
-        .pBindings = bindings,
+        .bindingCount = n_bindings,
+        .pBindings = binds,
     };
-    r = vkCreateDescriptorSetLayout(g.device, &slci, nullptr, &g_gemv.set_layout);
+    r = vkCreateDescriptorSetLayout(g.device, &slci, nullptr, &k->set_layout);
     if (r != VK_SUCCESS) {
-        return vk_err("vkCreateDescriptorSetLayout(gemv)", r);
+        return vk_err("vkCreateDescriptorSetLayout", r);
     }
     const VkPushConstantRange pc_range = {
-        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-        .offset = 0,
-        .size = 2u * sizeof(uint32_t), // M, K
-    };
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = push_size};
     const VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
-        .pSetLayouts = &g_gemv.set_layout,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &pc_range,
+        .pSetLayouts = &k->set_layout,
+        .pushConstantRangeCount = push_size > 0 ? 1 : 0,
+        .pPushConstantRanges = push_size > 0 ? &pc_range : nullptr,
     };
-    r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g_gemv.pipeline_layout);
+    r = vkCreatePipelineLayout(g.device, &plci, nullptr, &k->pipeline_layout);
     if (r != VK_SUCCESS) {
-        return vk_err("vkCreatePipelineLayout(gemv)", r);
+        return vk_err("vkCreatePipelineLayout", r);
     }
     const VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                  .module = g_gemv.module,
+                  .module = k->module,
                   .pName = "main"},
-        .layout = g_gemv.pipeline_layout,
+        .layout = k->pipeline_layout,
     };
-    r = vkCreateComputePipelines(g.device, nullptr, 1, &cpci, nullptr, &g_gemv.pipeline);
+    r = vkCreateComputePipelines(g.device, nullptr, 1, &cpci, nullptr, &k->pipeline);
     if (r != VK_SUCCESS) {
-        return vk_err("vkCreateComputePipelines(gemv)", r);
+        return vk_err("vkCreateComputePipelines", r);
     }
-    const VkDescriptorPoolSize pool_size = {
-        .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .descriptorCount = 3u * 64u,
-    };
-    const VkDescriptorPoolCreateInfo dpci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 64,
-        .poolSizeCount = 1,
-        .pPoolSizes = &pool_size,
-    };
-    r = vkCreateDescriptorPool(g.device, &dpci, nullptr, &g_gemv.desc_pool);
-    if (r != VK_SUCCESS) {
-        return vk_err("vkCreateDescriptorPool(gemv)", r);
-    }
-    g_gemv.ready = true;
     return TOUKA_OK;
 }
 
+static void kernel_teardown(vk_kernel_t *k) {
+    if (k->pipeline == VK_NULL_HANDLE) {
+        return;
+    }
+    vkDestroyPipeline(g.device, k->pipeline, nullptr);
+    vkDestroyPipelineLayout(g.device, k->pipeline_layout, nullptr);
+    vkDestroyDescriptorSetLayout(g.device, k->set_layout, nullptr);
+    vkDestroyShaderModule(g.device, k->module, nullptr);
+    memset(k, 0, sizeof(*k));
+}
+
+static vk_kernel_t g_gemv = {0};
+static vk_kernel_t g_gemm = {0};
+static vk_kernel_t g_attn = {0};
+static vk_kernel_t g_router = {0};
+static vk_kernel_t g_act = {0};
+static vk_kernel_t g_reduce = {0};
+
+static void vk_kernels_teardown(void) {
+    kernel_teardown(&g_gemv);
+    kernel_teardown(&g_gemm);
+    kernel_teardown(&g_attn);
+    kernel_teardown(&g_router);
+    kernel_teardown(&g_act);
+    kernel_teardown(&g_reduce);
+    if (g_desc_pool != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(g.device, g_desc_pool, nullptr);
+        g_desc_pool = VK_NULL_HANDLE;
+    }
+    if (g_moe.act != nullptr) {
+        vk_buf_free((touka_buf_t)g_moe.act);
+        g_moe.act = nullptr;
+    }
+    if (g_moe.acc != nullptr) {
+        vk_buf_free((touka_buf_t)g_moe.acc);
+        g_moe.acc = nullptr;
+    }
+    if (g_moe.ids != nullptr) {
+        vk_buf_free((touka_buf_t)g_moe.ids);
+        g_moe.ids = nullptr;
+        g_moe.ids_map = nullptr;
+    }
+    if (g_moe.wts != nullptr) {
+        vk_buf_free((touka_buf_t)g_moe.wts);
+        g_moe.wts = nullptr;
+    }
+    memset(&g_moe, 0, sizeof(g_moe));
+}
+
+// ---- embedded SPIR-V (C23 #embed) ------------------------------------------------------
+
+#if TOUKA_VK_HAS_GEMV_SHADER
+alignas(32) static const unsigned char spv_trellis_gemv[] = {
+#embed "generated/trellis_gemv.spv"
+};
+static_assert(sizeof(spv_trellis_gemv) > 64, "trellis_gemv.spv empty (#embed broken)");
+#endif
+#if TOUKA_VK_HAS_GEMM_SHADER
+alignas(32) static const unsigned char spv_prefill_gemm[] = {
+#embed "generated/prefill_gemm.spv"
+};
+static_assert(sizeof(spv_prefill_gemm) > 64, "prefill_gemm.spv empty (#embed broken)");
+#endif
+#if TOUKA_VK_HAS_ATTN_SHADER
+alignas(32) static const unsigned char spv_attn_gqa3[] = {
+#embed "generated/attn_gqa3.spv"
+};
+static_assert(sizeof(spv_attn_gqa3) > 64, "attn_gqa3.spv empty (#embed broken)");
+#endif
+#if TOUKA_VK_HAS_MOE_SHADER
+alignas(32) static const unsigned char spv_moe_router[] = {
+#embed "generated/moe_router.spv"
+};
+alignas(32) static const unsigned char spv_moe_act[] = {
+#embed "generated/moe_act.spv"
+};
+alignas(32) static const unsigned char spv_moe_reduce[] = {
+#embed "generated/moe_reduce.spv"
+};
+static_assert(sizeof(spv_moe_router) > 64, "moe_router.spv empty");
+static_assert(sizeof(spv_moe_act) > 64, "moe_act.spv empty");
+static_assert(sizeof(spv_moe_reduce) > 64, "moe_reduce.spv empty");
+#endif
+
+// barrier: pending host->device copies must be visible to compute, and compute
+// writes must be visible to later compute (same queue, no implicit ordering).
+static void barrier_to_compute(uint32_t stream) {
+    stream_barrier(stream, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+
+static void barrier_compute_to_compute(uint32_t stream) {
+    stream_barrier(stream, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+
+static void barrier_compute_to_transfer(uint32_t stream) {
+    stream_barrier(stream, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
+// ---- compute kernels: op implementations ---------------------------------------------
+
+#if TOUKA_VK_HAS_GEMV_SHADER
 static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
                                       uint32_t M, uint32_t K, uint32_t stream_id) {
     if (stream_id >= TOUKA_VK_MAX_STREAMS) {
@@ -802,63 +1045,21 @@ static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, tou
     if (st != TOUKA_OK) {
         return st;
     }
-    st = gemv_pipeline_init();
+    st = kernel_init(&g_gemv, spv_trellis_gemv, sizeof(spv_trellis_gemv), 3, 2u * sizeof(uint32_t));
     if (st != TOUKA_OK) {
         return st;
     }
-
-    VkDescriptorSet set = nullptr;
-    const VkDescriptorSetAllocateInfo dai = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = g_gemv.desc_pool,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &g_gemv.set_layout,
-    };
-    VkResult r = vkAllocateDescriptorSets(g.device, &dai, &set);
-    if (r == VK_ERROR_OUT_OF_POOL_MEMORY) { // recycle the whole pool
-        vkResetDescriptorPool(g.device, g_gemv.desc_pool, 0);
-        r = vkAllocateDescriptorSets(g.device, &dai, &set);
+    touka_status_t sb = stream_begin(stream_id);
+    if (sb != TOUKA_OK) {
+        return sb;
     }
-    if (r != VK_SUCCESS) {
-        return vk_err("vkAllocateDescriptorSets(gemv)", r);
-    }
-    const VkDescriptorBufferInfo infos[3] = {
-        {((struct touka_buf_s *)out)->buf, TOUKA_VK_HDR_BYTES, (VkDeviceSize)M * sizeof(float)},
-        {((struct touka_buf_s *)w_packed)->buf, TOUKA_VK_HDR_BYTES,
-         (VkDeviceSize)M * K * sizeof(float)},
-        {((struct touka_buf_s *)x)->buf, TOUKA_VK_HDR_BYTES, (VkDeviceSize)K * sizeof(float)},
-    };
-    const VkWriteDescriptorSet writes[3] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .pBufferInfo = &infos[0]},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .pBufferInfo = &infos[1]},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .pBufferInfo = &infos[2]},
-    };
-    vkUpdateDescriptorSets(g.device, 3, writes, 0, nullptr);
-
+    barrier_to_compute(stream_id);
+    const VkBuffer bufs[3] = {((struct touka_buf_s *)out)->buf, ((struct touka_buf_s *)w_packed)->buf,
+                              ((struct touka_buf_s *)x)->buf};
     const uint32_t pc[2] = {M, K};
-    const touka_status_t bst = stream_begin(stream_id);
-    if (bst != TOUKA_OK) {
-        return bst;
-    }
-    vkCmdBindPipeline(g.cmd[stream_id], VK_PIPELINE_BIND_POINT_COMPUTE, g_gemv.pipeline);
-    vkCmdBindDescriptorSets(g.cmd[stream_id], VK_PIPELINE_BIND_POINT_COMPUTE,
-                            g_gemv.pipeline_layout, 0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(g.cmd[stream_id], g_gemv.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                       sizeof(pc), pc);
-    vkCmdDispatch(g.cmd[stream_id], (M + 255u) / 256u, 1, 1);
-    return TOUKA_OK; // execution retires at sync_stream / readback flush
+    return kernel_dispatch(&g_gemv, bufs, 3, pc, sizeof(pc), (M + 255u) / 256u, stream_id);
 }
-#else // !TOUKA_VK_HAS_GEMV_SHADER
-
-static void gemv_teardown(void) {
-}
-
+#else
 static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
                                       uint32_t M, uint32_t K, uint32_t stream_id) {
     (void)out;
@@ -870,33 +1071,52 @@ static touka_status_t vk_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, tou
     set_err("trellis_gemv: built without glslc (no embedded SPIR-V)");
     return TOUKA_ERR_UNSUPPORTED;
 }
-#endif // TOUKA_VK_HAS_GEMV_SHADER
+#endif
 
-// ---- remaining operators (P3-2 follow-ups) ---------------------------------------------
-
-#define TOUKA_VK_NOT_IMPL(op_name)                                                                 \
-    do {                                                                                           \
-        set_err("%s: not implemented yet (SPIR-V kernels land in P3-2)", op_name);                 \
-        return TOUKA_ERR_UNSUPPORTED;                                                              \
-    } while (0)
-
-static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
-                                           const touka_buf_t *expert_ptrs,
-                                           const uint32_t *active_ids, uint32_t top_k,
-                                           uint32_t hidden_size, uint32_t intermediate_size,
-                                           uint32_t layer_idx, uint32_t stream_id) {
-    (void)hidden;
-    (void)router_logits;
-    (void)expert_ptrs;
-    (void)active_ids;
-    (void)top_k;
-    (void)hidden_size;
-    (void)intermediate_size;
-    (void)layer_idx;
-    (void)stream_id;
-    TOUKA_VK_NOT_IMPL("trellis_moe_fused");
+#if TOUKA_VK_HAS_GEMM_SHADER
+static touka_status_t vk_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
+                                           uint32_t M, uint32_t N, uint32_t K,
+                                           uint32_t stream_id) {
+    if (stream_id >= TOUKA_VK_MAX_STREAMS) {
+        set_err("gemm: stream %u exceeds cap %u", stream_id, TOUKA_VK_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (M == 0 || N == 0 || K == 0) {
+        set_err("gemm: degenerate dims (M=%u N=%u K=%u)", M, N, K);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const size_t w_bytes = (size_t)M * K * sizeof(float);
+    const size_t x_bytes = (size_t)N * K * sizeof(float);
+    const size_t o_bytes = (size_t)N * M * sizeof(float);
+    touka_status_t st = buf_check(out, 0, o_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(w_packed, 0, w_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(x_q8, 0, x_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = kernel_init(&g_gemm, spv_prefill_gemm, sizeof(spv_prefill_gemm), 3, 3u * sizeof(uint32_t));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    touka_status_t sb = stream_begin(stream_id);
+    if (sb != TOUKA_OK) {
+        return sb;
+    }
+    barrier_to_compute(stream_id);
+    const VkBuffer bufs[3] = {((struct touka_buf_s *)out)->buf,
+                              ((struct touka_buf_s *)w_packed)->buf,
+                              ((struct touka_buf_s *)x_q8)->buf};
+    const uint32_t pc[3] = {M, N, K};
+    return kernel_dispatch(&g_gemm, bufs, 3, pc, sizeof(pc),
+                           ((uint32_t)((size_t)N * M + 255u)) / 256u, stream_id);
 }
-
+#else
 static touka_status_t vk_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
                                            uint32_t M, uint32_t N, uint32_t K,
                                            uint32_t stream_id) {
@@ -907,9 +1127,64 @@ static touka_status_t vk_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed
     (void)N;
     (void)K;
     (void)stream_id;
-    TOUKA_VK_NOT_IMPL("prefill_gemm_idot");
+    set_err("prefill_gemm_idot: built without glslc (no embedded SPIR-V)");
+    return TOUKA_ERR_UNSUPPORTED;
 }
+#endif
 
+#if TOUKA_VK_HAS_ATTN_SHADER
+static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
+                                        touka_buf_t v_cache, uint32_t num_kv_heads,
+                                        uint32_t head_dim, uint32_t seq_len, uint32_t window_size,
+                                        bool is_global, uint32_t stream_id) {
+    if (stream_id >= TOUKA_VK_MAX_STREAMS) {
+        set_err("attn: stream %u exceeds cap %u", stream_id, TOUKA_VK_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (num_kv_heads == 0 || head_dim == 0 || seq_len == 0) {
+        set_err("attn: degenerate geometry (kv=%u D=%u S=%u)", num_kv_heads, head_dim, seq_len);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (!is_global && window_size == 0) {
+        set_err("attn: sliding layer requires window_size > 0");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const uint32_t hq = num_kv_heads * 3u;
+    const size_t q_bytes = (size_t)hq * head_dim * sizeof(float);
+    const size_t kv_bytes = (size_t)num_kv_heads * seq_len * head_dim * sizeof(float);
+    touka_status_t st = buf_check(out, 0, q_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(q, 0, q_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(k_cache, 0, kv_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(v_cache, 0, kv_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = kernel_init(&g_attn, spv_attn_gqa3, sizeof(spv_attn_gqa3), 4, 4u * sizeof(uint32_t));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    const uint32_t start = is_global ? 0u : (seq_len > window_size ? seq_len - window_size : 0u);
+    touka_status_t bst = stream_begin(stream_id);
+    if (bst != TOUKA_OK) {
+        return bst;
+    }
+    barrier_to_compute(stream_id);
+    const VkBuffer bufs[4] = {((struct touka_buf_s *)q)->buf, ((struct touka_buf_s *)k_cache)->buf,
+                              ((struct touka_buf_s *)v_cache)->buf,
+                              ((struct touka_buf_s *)out)->buf};
+    const uint32_t pc[4] = {num_kv_heads, head_dim, seq_len, start};
+    return kernel_dispatch(&g_attn, bufs, 4, pc, sizeof(pc), (hq + 31u) / 32u, stream_id);
+}
+#else
 static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
                                         touka_buf_t v_cache, uint32_t num_kv_heads,
                                         uint32_t head_dim, uint32_t seq_len, uint32_t window_size,
@@ -924,8 +1199,135 @@ static touka_status_t vk_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_bu
     (void)window_size;
     (void)is_global;
     (void)stream_id;
-    TOUKA_VK_NOT_IMPL("attn_k8v4_gqa3");
+    set_err("attn_k8v4_gqa3: built without glslc (no embedded SPIR-V)");
+    return TOUKA_ERR_UNSUPPORTED;
 }
+#endif
+
+#if TOUKA_VK_HAS_MOE_SHADER
+static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
+                                           const touka_buf_t *expert_ptrs,
+                                           const uint32_t *active_ids, uint32_t top_k,
+                                           uint32_t hidden_size, uint32_t intermediate_size,
+                                           uint32_t layer_idx, uint32_t stream_id) {
+    (void)layer_idx;
+    if (stream_id >= TOUKA_VK_MAX_STREAMS) {
+        set_err("moe: stream %u exceeds cap %u", stream_id, TOUKA_VK_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (top_k == 0 || hidden_size == 0 || intermediate_size == 0) {
+        set_err("moe: degenerate geometry (top_k=%u H=%u I=%u)", top_k, hidden_size,
+                intermediate_size);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (active_ids == nullptr || expert_ptrs == nullptr) {
+        set_err("moe: null routing inputs");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const size_t H = hidden_size;
+    const size_t I = intermediate_size;
+    const size_t e_bytes = 3u * H * I * sizeof(float);
+    touka_status_t st = buf_check(hidden, 0, H * sizeof(float));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    for (uint32_t k = 0; k < top_k; k++) {
+        st = buf_check(router_logits, (size_t)active_ids[k] * sizeof(float), sizeof(float));
+        if (st != TOUKA_OK) {
+            return st; // router index out of range
+        }
+        st = buf_check(expert_ptrs[k], 0, e_bytes);
+        if (st != TOUKA_OK) {
+            return st;
+        }
+    }
+    st = moe_ensure_scratch(hidden_size, intermediate_size, top_k);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = kernel_init(&g_router, spv_moe_router, sizeof(spv_moe_router), 3, sizeof(uint32_t));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = kernel_init(&g_act, spv_moe_act, sizeof(spv_moe_act), 3, 2u * sizeof(uint32_t));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = kernel_init(&g_reduce, spv_moe_reduce, sizeof(spv_moe_reduce), 4, 3u * sizeof(uint32_t));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+
+    touka_status_t bst = stream_begin(stream_id);
+    if (bst != TOUKA_OK) {
+        return bst;
+    }
+    barrier_to_compute(stream_id);
+    // stage host routing ids via the mapped host-visible scratch buffer
+    memcpy(g_moe.ids_map, active_ids, top_k * sizeof(uint32_t));
+    // zero the accumulator (fill is a TRANSFER op; ordered in-stream)
+    vkCmdFillBuffer(g.cmd[stream_id], ((struct touka_buf_s *)g_moe.acc)->buf, TOUKA_VK_HDR_BYTES,
+                    H * sizeof(float), 0);
+    barrier_to_compute(stream_id);
+
+    const VkBuffer logit_buf = ((struct touka_buf_s *)router_logits)->buf;
+    const VkBuffer ids_buf = ((struct touka_buf_s *)g_moe.ids)->buf;
+    const VkBuffer wts_buf = ((struct touka_buf_s *)g_moe.wts)->buf;
+    const VkBuffer acc_buf = ((struct touka_buf_s *)g_moe.acc)->buf;
+    const VkBuffer act_buf = ((struct touka_buf_s *)g_moe.act)->buf;
+    const VkBuffer hid_buf = ((struct touka_buf_s *)hidden)->buf;
+
+    // router: wts = softmax(logits[ids])
+    {
+        const VkBuffer bufs[3] = {logit_buf, ids_buf, wts_buf};
+        const uint32_t pc_router[1] = {top_k};
+        bst = kernel_dispatch(&g_router, bufs, 3, pc_router, sizeof(pc_router), 1, stream_id);
+        if (bst != TOUKA_OK) {
+            return bst;
+        }
+    }
+    barrier_compute_to_compute(stream_id);
+    for (uint32_t k = 0; k < top_k; k++) {
+        const VkBuffer expert_buf = ((struct touka_buf_s *)expert_ptrs[k])->buf;
+        const VkBuffer act_bufs[3] = {expert_buf, hid_buf, act_buf};
+        const uint32_t pc_act[2] = {hidden_size, intermediate_size};
+        bst = kernel_dispatch(&g_act, act_bufs, 3, pc_act, sizeof(pc_act),
+                              (intermediate_size + 127u) / 128u, stream_id);
+        if (bst != TOUKA_OK) {
+            return bst;
+        }
+        barrier_compute_to_compute(stream_id);
+        const VkBuffer red_bufs[4] = {expert_buf, act_buf, acc_buf, wts_buf};
+        const uint32_t pc_red[3] = {hidden_size, intermediate_size, k};
+        bst = kernel_dispatch(&g_reduce, red_bufs, 4, pc_red, sizeof(pc_red),
+                              (hidden_size + 127u) / 128u, stream_id);
+        if (bst != TOUKA_OK) {
+            return bst;
+        }
+        barrier_compute_to_compute(stream_id);
+    }
+    barrier_compute_to_transfer(stream_id);
+    return record_copy(stream_id, acc_buf, hid_buf, H * sizeof(float));
+}
+#else
+static touka_status_t vk_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
+                                           const touka_buf_t *expert_ptrs,
+                                           const uint32_t *active_ids, uint32_t top_k,
+                                           uint32_t hidden_size, uint32_t intermediate_size,
+                                           uint32_t layer_idx, uint32_t stream_id) {
+    (void)hidden;
+    (void)router_logits;
+    (void)expert_ptrs;
+    (void)active_ids;
+    (void)top_k;
+    (void)hidden_size;
+    (void)intermediate_size;
+    (void)layer_idx;
+    (void)stream_id;
+    set_err("trellis_moe_fused: built without glslc (no embedded SPIR-V)");
+    return TOUKA_ERR_UNSUPPORTED;
+}
+#endif
 
 static touka_status_t vk_l18_hybrid_memory(touka_buf_t residual, touka_buf_t pkm_flash,
                                            touka_buf_t tree_flash, uint32_t token_pos,
@@ -935,7 +1337,8 @@ static touka_status_t vk_l18_hybrid_memory(touka_buf_t residual, touka_buf_t pkm
     (void)tree_flash;
     (void)token_pos;
     (void)stream_id;
-    TOUKA_VK_NOT_IMPL("l18_hybrid_memory");
+    set_err("l18_hybrid_memory: not implemented (blocked on the real l18_memory_flash.bin layout)");
+    return TOUKA_ERR_UNSUPPORTED;
 }
 
 // ---- vtable ---------------------------------------------------------------------------------

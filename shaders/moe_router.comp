@@ -1,0 +1,31 @@
+#version 450
+// touka-engine — fused MoE, part 1/3: router softmax over the selected logits.
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) readonly buffer IdsBuf { uint ids[]; };
+layout(std430, binding = 2) writeonly buffer WtsBuf { float wts[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint top_k;
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) {
+        return;
+    }
+    float lmax = -3.4e38;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        lmax = max(lmax, logits[ids[k]]);
+    }
+    float sum = 0.0;
+    float w[8]; // supports top_k <= 8
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        w[k] = exp(logits[ids[k]] - lmax);
+        sum += w[k];
+    }
+    const float inv = 1.0 / sum;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        wts[k] = w[k] * inv;
+    }
+}
