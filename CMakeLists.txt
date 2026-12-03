@@ -5,21 +5,29 @@ project(touka-engine
     DESCRIPTION "Cross-platform heterogeneous LLM inference engine (C23, Vulkan base + CUDA tensor plugin)"
     LANGUAGES C)
 
+option(TOUKA_BUILD_TESTS "Build unit tests" ON)
+option(TOUKA_WERROR "Treat all warnings as errors (charter: zero-warning builds)" ON)
+option(TOUKA_BUILD_CUDA "Build the CUDA backend plugin (requires nvcc, CUDA Toolkit >= 12)" OFF)
+option(TOUKA_PLUGIN_ONLY
+       "Build backend plugins only — no C23 host targets (used by the cuda-gate CI)" OFF)
+
 # ---------------------------------------------------------------------------
-# D1 (plan v1.1): hard-lock LLVM/Clang >= 23. MSVC cl.exe is rejected by charter
-# (no full C23: #embed / _BitInt / nullptr). clang-cl is acceptable in principle
-# but CI pins plain clang from the LLVM 23.1.0 release assets.
+# D1 (plan v1.1): hard-lock LLVM/Clang >= 23 for the C23 host code. The CUDA
+# plugin is nvcc-owned (charter §2.1) and excluded via TOUKA_PLUGIN_ONLY, so
+# the cuda-gate container needs no clang toolchain.
 # ---------------------------------------------------------------------------
-if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
-    message(FATAL_ERROR
-        "touka-engine requires LLVM/Clang as the C compiler (found '${CMAKE_C_COMPILER_ID}'). "
-        "MSVC cl.exe is not supported by the charter.")
-endif()
-if(CMAKE_C_COMPILER_VERSION VERSION_LESS 23)
-    message(FATAL_ERROR
-        "touka-engine hard-locks Clang >= 23 (found ${CMAKE_C_COMPILER_VERSION}). "
-        "Linux: wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23 ; "
-        "Windows: clang+llvm-23.1.0-x86_64-pc-windows-msvc.tar.xz from llvm-project releases.")
+if(NOT TOUKA_PLUGIN_ONLY)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR
+            "touka-engine requires LLVM/Clang as the C compiler (found '${CMAKE_C_COMPILER_ID}'). "
+            "MSVC cl.exe is not supported by the charter.")
+    endif()
+    if(CMAKE_C_COMPILER_VERSION VERSION_LESS 23)
+        message(FATAL_ERROR
+            "touka-engine hard-locks Clang >= 23 (found ${CMAKE_C_COMPILER_VERSION}). "
+            "Linux: wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23 ; "
+            "Windows: clang+llvm-23.1.0-x86_64-pc-windows-msvc.tar.xz from llvm-project releases.")
+    endif()
 endif()
 
 set(CMAKE_C_STANDARD 23)
@@ -29,10 +37,6 @@ set(CMAKE_C_EXTENSIONS OFF)
 # Host static libs get linked into backend plugins (.so/.dll); PIC is required
 # for that (e.g. thread_local relocations in shared objects).
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-option(TOUKA_BUILD_TESTS "Build unit tests" ON)
-option(TOUKA_WERROR "Treat all warnings as errors (charter: zero-warning builds)" ON)
-option(TOUKA_BUILD_CUDA "Build the CUDA backend plugin (requires nvcc, CUDA Toolkit >= 12)" OFF)
 
 add_compile_options(
     -O3
@@ -53,12 +57,16 @@ endif()
 
 find_package(Threads REQUIRED)
 
-enable_testing()
+if(NOT TOUKA_PLUGIN_ONLY)
+    enable_testing()
+endif()
 
-add_subdirectory(src)
-add_subdirectory(tools)
-if(TOUKA_BUILD_TESTS)
-    add_subdirectory(tests)
+if(NOT TOUKA_PLUGIN_ONLY)
+    add_subdirectory(src)
+    add_subdirectory(tools)
+    if(TOUKA_BUILD_TESTS)
+        add_subdirectory(tests)
+    endif()
 endif()
 
 # CUDA backend plugin: built by nvcc only, never linked into the C23 host

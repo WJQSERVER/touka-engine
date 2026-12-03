@@ -28,19 +28,17 @@ jobs:
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
     steps:
-      - name: Install tooling (git/ninja/cmake/clang-23 in container)
+      - name: Install tooling (git/ninja/cmake in container)
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ninja-build cmake binutils ca-certificates wget
-          wget -qO- https://apt.llvm.org/llvm.sh | bash -s -- 23
-          clang-23 --version
+          apt-get install -y --no-install-recommends git ninja-build cmake binutils ca-certificates
           nvcc --version
           cmake --version
 
       - uses: actions/checkout@v7
 
-      - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_BUILD_TYPE=Release -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
+      - name: Configure (plugin-only: nvcc owns the CUDA target; no clang needed)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
 
       - name: Build plugin (sm_75)
         run: cmake --build build --target touka_cuda --parallel
