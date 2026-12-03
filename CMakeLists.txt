@@ -39,6 +39,13 @@ if(TOUKA_WERROR)
     add_compile_options(-Werror)
 endif()
 
+# MSVC's CRT marks fopen/strcpy & co. as deprecated ("use fopen_s"). The
+# charter targets portable C23, not Microsoft-specific _s functions; bounded
+# usage is enforced by review + tests instead.
+if(WIN32)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
 find_package(Threads REQUIRED)
 
 enable_testing()
