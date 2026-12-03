@@ -23,18 +23,26 @@
 |---|---|---|---|
 | CUDA 早期 3-pass | 每 head 一线程，3 次扫 K/V | 553 ms | 2.21 s |
 | CUDA 融合单 pass | 每 head 一线程 + shared 累加器 | 12.8 ms | 50.9 ms |
+| CUDA warp-per-head | 每 head 一 warp，寄存器累加器 | 1.03 ms | 4.08 ms |
 | VK 融合单 pass（GLSL） | 每 invocation 一 head + local 累加器 | 28.8 ms | 91 ms |
+
+CUDA 侧现为 **split-K + merge**：token 区间切块后各 block 产出 partial online-softmax 状态，
+再由 merge kernel 合并（合并代数由 `tests/test_attn_split_merge.c` 在 CI 中固定）。
+3 个 query head 共享同一 kv head 的 K/V 行读取（每 kv head 一 warp），消除 3× 冗余流量。
 
 分页路径（plugin 私有导出 `touka_tensor_attn_paged_dev`，v1 vtable 不变）：
 页大小 P=16 tokens，block table 做逻辑页→物理页置换（验证分页确实生效），
-known-answer 对拍 CPU oracle（容差 2e-3 相对误差）。同一 query head 的 K/V 页由 3 个
-query head 共享读取（当前无跨 warp 复用），故有效带宽低于峰值。
+known-answer 对拍 CPU oracle（容差 2e-3 相对误差）。同一 kv head 的 K/V 页由 3 个
+query head 共享读取（消除 3× 冗余流量）。
 
 | 分页实现 | S=4096 | S=131072 | 有效带宽 |
 |---|---|---|---|
 | 每 head 一线程（串行） | 62.5 ms | 1.65 s | 0.6 GB/s |
 | warp-per-head（寄存器累加器） | 7.7 ms | 158 ms | 6.8 GB/s |
-| + split-K/merge（≤64 splits） | **4.0 ms** | **14.3 ms** | **75.1 GB/s** |
+| + split-K/merge（≤64 splits） | **4.0 ms** | 14.3 ms | 75.1 GB/s |
+| + 3 个 query head 共享 K/V 读取 | 7.7 ms* | **11.8 ms** | **90.8 GB/s** |
+
+\* 小 S 时 split 数不足导致并行度下降（后续把 split 下限改为 512 tokens/片、上限 256 片修正）。
 
 合并代数已用本地 Python 复现验证（partial online softmax 合并 vs 单遍结果误差 2.4e-17）。
 
