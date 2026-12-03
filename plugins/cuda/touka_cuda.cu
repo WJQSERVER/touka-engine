@@ -333,7 +333,9 @@ __global__ void k_gemv_int8_dp4a(const int8_t *__restrict__ w, const int8_t *__r
         return;
     }
     const uint32_t lane = threadIdx.x;
-    const uint32_t words = K >> 2;               // K multiple of 4 (enforced host-side)
+    // int4 is 16 bytes (four int32 lanes, each packing four int8 values):
+    // one int4 word covers 16 K elements, not 4. K must be 16-aligned.
+    const uint32_t words = K >> 4;
     const int4 *w4 = reinterpret_cast<const int4 *>(w + (size_t)row * K);
     const int4 *x4 = reinterpret_cast<const int4 *>(x);
 
@@ -975,7 +977,7 @@ const touka_tensor_ops_t g_cuda_ops = {
 // Stream 0 is used; callers stage data via the plugin's buf_alloc/h2d first.
 extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemv_int8_dev(
     const signed char *dA, const signed char *dX, float *dOut, uint32_t M, uint32_t K) {
-    if (dA == nullptr || dX == nullptr || dOut == nullptr || M == 0 || K == 0 || (K & 3u) != 0) {
+    if (dA == nullptr || dX == nullptr || dOut == nullptr || M == 0 || K == 0 || (K & 15u) != 0) {
         return -1;
     }
     const dim3 grid((M + 7) / 8);          // 8 rows per block
