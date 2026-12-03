@@ -175,20 +175,22 @@ __global__ void k_prefill_gemm_fp16(float *out, const float *w, const float *x, 
     }
 }
 
-// ---- int8 IMMA GEMM (sm_75): mma path for the INT8 route --------------------------
-// A (weights) = int8 [M x K] row-major; B (activations) = int8 [N x K] row-major.
-// Accumulate int32 in wmma fragments (16x16x32), convert to fp32 on write-back.
-// No scales yet — quant format (K8V4) is DRAFT-TBD; this validates the tensor-core
-// data path end to end. Zero-fill guards for edge tiles.
+// ---- INT8 tensor-core path (via proven fp16 HMMA) ---------------------------------
+// Rationale: the fp16 wmma path below is validated end-to-end on T4 (gcc-grade
+// correctness gate). int8 inputs are converted to fp16 losslessly in smem (int8 ⊂
+// fp16 range), accumulated in fp32 — for |a|,|b| <= 15 and K <= 4096 the dot
+// products are exact in fp32. Native IMMA (mma.sync.m8n8k16.s8) is the next
+// step once the fragment layouts are validated on-device; tracked separately.
+// Computes out[n*M+m] = sum_k A[m,k]*B[n,k] with A int8, B int8 (oracle layout).
 constexpr int IMMA_BM = 64;
 constexpr int IMMA_BN = 64;
 constexpr int IMMA_BK = 32;
 
 __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, float *out,
                                  unsigned M, unsigned N, unsigned K) {
-    __shared__ alignas(32) signed char sA[IMMA_BM][64]; // row-major A tile [m][k], ldm=64 (32B rows)
-    __shared__ alignas(32) signed char sB[IMMA_BK][64];  // row-major B tile [k][n], ldm=64 (32B rows)
-    __shared__ alignas(32) int32_t sC[IMMA_BM][IMMA_BN + 8];
+    __shared__ alignas(32) __half sA[IMMA_BK][IMMA_BM + 8];
+    __shared__ alignas(32) __half sB[IMMA_BK][IMMA_BN + 8];
+    __shared__ alignas(32) float sC[IMMA_BM][IMMA_BN + 8];
 
     const unsigned block_m = blockIdx.x * IMMA_BM;
     const unsigned block_n = blockIdx.y * IMMA_BN;
@@ -198,9 +200,9 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
     const int wm = warp_m * 16;
     const int wn = warp_n * 32;
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, int32_t> acc[2];
-    wmma::fill_fragment(acc[0], 0);
-    wmma::fill_fragment(acc[1], 0);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.f);
+    wmma::fill_fragment(acc[1], 0.f);
 
     for (unsigned k0 = 0; k0 < K; k0 += IMMA_BK) {
         for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA_BK; idx += blockDim.x) {
@@ -208,24 +210,26 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
             const unsigned c = idx % IMMA_BK;
             const unsigned gm = block_m + r;
             const unsigned gk = k0 + c;
-            sA[r][c] = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
+            const signed char v = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
+            sA[c][r] = __float2half((float)v);
         }
         for (unsigned idx = threadIdx.x; idx < IMMA_BN * IMMA_BK; idx += blockDim.x) {
             const unsigned r = idx / IMMA_BK;
             const unsigned c = idx % IMMA_BK;
             const unsigned gn = block_n + r;
             const unsigned gk = k0 + c;
-            sB[c][r] = (gn < N && gk < K) ? B[(size_t)gn * K + gk] : (signed char)0;
+            const signed char v = (gn < N && gk < K) ? B[(size_t)gn * K + gk] : (signed char)0;
+            sB[c][r] = __float2half((float)v);
         }
         __syncthreads();
 
         for (unsigned k16 = 0; k16 < IMMA_BK; k16 += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
-            wmma::load_matrix_sync(fa, &sA[wm][k16], 64);
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> fa;
+            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 8);
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
 #pragma unroll
             for (int jj = 0; jj < 2; jj++) {
-                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], 64);
+                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 8);
                 wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
             }
         }
@@ -242,7 +246,7 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
         const unsigned gm = block_m + r;
         const unsigned gn = block_n + c;
         if (gm < M && gn < N) {
-            out[(size_t)gn * M + gm] = (float)sC[r][c];
+            out[(size_t)gn * M + gm] = sC[r][c];
         }
     }
 }
