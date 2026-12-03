@@ -423,29 +423,45 @@ __global__ void k_attn_paged_partial(float *scratch, const float *q, const float
                 acc[j][i] = 0.0f;
             }
         }
+        // q is loop-invariant: keep the three query heads' slices in registers.
+        float qr[3][8];
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            for (unsigned i = 0; i < per_lane; ++i) {
+                qr[j][i] = q[(size_t)(kvh * 3u + j) * D + lane + i * 32u];
+            }
+        }
+        unsigned cur_pg = ~0u;
+        const float *cur_kp = nullptr;
+        const float *cur_vp = nullptr;
         for (unsigned t = begin; t < end; ++t) {
             const unsigned pg = t / P;
             const unsigned off = t - pg * P;
-            const int32_t phys_i = block_table[static_cast<size_t>(kvh) * max_pages + pg];
-            if (phys_i < 0) {
+            // Block-table lookup is per page (P tokens), not per token: hoist it
+            // out of the address computation and out of the loop's critical path.
+            if (pg != cur_pg) {
+                cur_pg = pg;
+                const int32_t phys_i = block_table[static_cast<size_t>(kvh) * max_pages + pg];
+                cur_kp = phys_i < 0 ? nullptr : kp + (static_cast<size_t>(kvh) * max_pages +
+                                                      static_cast<size_t>(phys_i)) * P * D;
+                cur_vp = phys_i < 0 ? nullptr : vp + (static_cast<size_t>(kvh) * max_pages +
+                                                      static_cast<size_t>(phys_i)) * P * D;
+            }
+            if (cur_kp == nullptr) {
                 continue; // unmapped page (anti-swap eviction)
             }
-            const size_t base = (static_cast<size_t>(kvh) * max_pages +
-                                 static_cast<size_t>(phys_i)) * P * D +
-                                static_cast<size_t>(off) * D;
-            const float *kt = kp + base;
-            const float *vt = vp + base;
+            const float *kt = cur_kp + static_cast<size_t>(off) * D;
+            const float *vt = cur_vp + static_cast<size_t>(off) * D;
             float local[3];
             local[0] = 0.0f;
             local[1] = 0.0f;
             local[2] = 0.0f;
             for (unsigned i = 0; i < per_lane; ++i) {
                 const unsigned d = lane + i * 32u;
-                const float kv = kt[d];
-                const float vv = vt[d];
-                local[0] += q[(size_t)(kvh * 3u + 0u) * D + d] * kv;
-                local[1] += q[(size_t)(kvh * 3u + 1u) * D + d] * kv;
-                local[2] += q[(size_t)(kvh * 3u + 2u) * D + d] * kv;
+                const float kv = __ldcs(kt + d);
+                local[0] += qr[0][i] * kv;
+                local[1] += qr[1][i] * kv;
+                local[2] += qr[2][i] * kv;
             }
             #pragma unroll
             for (unsigned o = 16; o > 0; o >>= 1) {
@@ -468,7 +484,7 @@ __global__ void k_attn_paged_partial(float *scratch, const float *q, const float
                 l[j] += pr;
                 for (unsigned i = 0; i < per_lane; ++i) {
                     const unsigned d = lane + i * 32u;
-                    acc[j][i] += pr * vt[d];
+                    acc[j][i] += pr * __ldcs(vt + d);
                 }
             }
         }
@@ -511,6 +527,16 @@ __global__ void k_attn_contig_partial(float *scratch, const float *q, const floa
                 acc[j][i] = 0.0f;
             }
         }
+        // q for the three query heads is loop-invariant: hold it in registers
+        // instead of re-reading it from global once per token (that was 3*D
+        // global loads per token per kv head).
+        float qr[3][8];
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            for (unsigned i = 0; i < per_lane; ++i) {
+                qr[j][i] = q[(size_t)(kvh * 3u + j) * D + lane + i * 32u];
+            }
+        }
         for (unsigned t = begin; t < end; ++t) {
             const size_t base = (static_cast<size_t>(kvh) * S + t) * D;
             const float *kt = K + base;
@@ -521,10 +547,11 @@ __global__ void k_attn_contig_partial(float *scratch, const float *q, const floa
             local[2] = 0.0f;
             for (unsigned i = 0; i < per_lane; ++i) {
                 const unsigned d = lane + i * 32u;
-                const float kv = kt[d];
-                local[0] += q[(size_t)(kvh * 3u + 0u) * D + d] * kv;
-                local[1] += q[(size_t)(kvh * 3u + 1u) * D + d] * kv;
-                local[2] += q[(size_t)(kvh * 3u + 2u) * D + d] * kv;
+                // __ldcs: K/V stream past once; keep T4's 4 MB L2 for weights.
+                const float kv = __ldcs(kt + d);
+                local[0] += qr[0][i] * kv;
+                local[1] += qr[1][i] * kv;
+                local[2] += qr[2][i] * kv;
             }
             #pragma unroll
             for (unsigned o = 16; o > 0; o >>= 1) {
@@ -547,7 +574,7 @@ __global__ void k_attn_contig_partial(float *scratch, const float *q, const floa
                 l[j] += pr;
                 for (unsigned i = 0; i < per_lane; ++i) {
                     const unsigned d = lane + i * 32u;
-                    acc[j][i] += pr * vt[d];
+                    acc[j][i] += pr * __ldcs(vt + d);
                 }
             }
         }
