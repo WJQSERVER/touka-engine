@@ -17,6 +17,7 @@ touka_add_test(test_cpu_moe)
 touka_add_test(test_mini_forward)
 touka_add_test(test_backend_loader)
 touka_add_test(test_kslot)
+touka_add_test(test_attn_split_merge)
 
 if(TARGET touka_vk)
     touka_add_test(test_vk_backend)
