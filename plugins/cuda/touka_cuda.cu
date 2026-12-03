@@ -1949,7 +1949,11 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
         if (st != TOUKA_OK) {
             return st; // router index out of range
         }
-        st = buf_check(expert_ptrs[k], 0, e_bytes);
+        // The expert buffer is either the fp32 payload (e_bytes) or a packed
+        // int8 buffer carrying a 64-byte header (which is smaller). Validate
+        // against whichever the buffer actually holds: a fakely-sized buffer is
+        // rejected below, once the header has been read.
+        st = buf_check(expert_ptrs[k], 0, TOUKA_PACK_HDR_BYTES);
         if (st != TOUKA_OK) {
             return st;
         }
