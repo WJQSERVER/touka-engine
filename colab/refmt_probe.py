@@ -48,6 +48,14 @@ def sh(cmd):
 
 
 def main():
+    # this script does not inherit t4_t1_t2.py's environment: fetch the repo
+    if not os.path.isdir(os.path.join("touka-engine", ".git")):
+        sh("git clone --depth 1 https://github.com/WJQSERVER/touka-engine")
+    else:
+        sh("git -C touka-engine fetch --depth 1 origin main")
+        sh("git -C touka-engine reset --hard FETCH_HEAD")
+    os.chdir("touka-engine")
+
     sh("cmake -B build-cuda -DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON "
        "-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler")
     sh("cmake --build build-cuda --parallel")

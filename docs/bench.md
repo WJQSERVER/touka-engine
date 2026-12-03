@@ -94,8 +94,21 @@ P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known
 
 | 算子 | 几何 | 基线 | 优化后 | 加速比 | 正确性 |
 |---|---|---|---|---|---|
-| fused MoE | H=512, I=1024, E=8, top-2 | 52.58 ms | **2.18 ms** | **24×** | A3 `max_abs_diff=2.5e-05`（与基线同值） |
-| fused QKV | H=512, KV=8, D=128 | 三次独立 launch 368.9 µs / 14.2 GFLOP/s | **单 launch 126.5 µs / 41.4 GFLOP/s** | **2.9×** | `mismatches=0`（逐位） |
+| fused MoE（fp32 路径） | H=512, I=1024, E=8, top-2 | 52.58 ms | **2.18 ms** | **24×** | A3 `max_abs_diff=2.5e-05` |
+| fused MoE（fp32，官方几何） | H=2304, I=1152, E=128, top-8 | — | 1161.9 µs | — | `max_abs=3.96e-08` |
+| **fused MoE（packed int8，官方几何）** | H=2304, I=1152, E=128, top-8 | 1161.9 µs | **582–618 µs**（~1.9×） | 权重流量 **399×** | `max_abs=4.07e-08` |
+| fused MoE（packed int8，小几何） | H=512, I=1024, E=8, top-8 | 280.7 µs | 266.5–270 µs | 1.04× | `max_abs=4.77e-09` |
+| fused QKV | H=512, KV=8, D=128 | 三次 launch 368.9 µs / 14.2 GFLOP/s | **单 launch 126.5 µs / 41.4 GFLOP/s** | **2.9×** | `mismatches=0` |
+
+**int8 MoE 权重流量（decode TPS 的直接决定因素）**：
+
+| 几何 | fp32 | int8 | 缩小 | 隐含 decode 上限（T4 320 GB/s） |
+|---|---|---|---|---|
+| H=2304, top-8 | 254.8 MB | **63.8 MB** | **3.99×** | 1256 → 5012 tok/s |
+| H=512, top-8 | 50.3 MB | 12.7 MB | 3.97× | 6358 → 25266 tok/s |
+
+小几何只快 4% 的原因：12.7 MB 权重在 270 µs 里占比小，launch 与计算占主导；
+官方几何（63.8 MB）下带宽优势完全体现，**1.9×**。
 
 ## 6. 解读
 
