@@ -109,9 +109,8 @@ def main() -> int:
 
     # 5b) INT8 IMMA GEMM correctness (int8 x int8 -> int32 accumulate)
     sh("cmake --build build-cuda --target touka_imma_test --parallel")
-    for dims in "128 32 1024" "100 20 100" "512 16 4096"; do
+    for dims in ("128 32 1024", "100 20 100", "512 16 4096"):
         sh(f"build-cuda/touka_imma_test {plugin} {dims}")
-    done
 
     # 6) A3 ladder: CUDA gemv vs CPU REFERENCE oracle + baseline benchmark
     # 6) A3 ladder: every backend kernel vs the CPU REFERENCE oracle — CUDA (nvcc)
