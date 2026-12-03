@@ -359,8 +359,10 @@ __global__ void k_gemv_int8_dp4a(const int8_t *__restrict__ w, const int8_t *__r
 }
 
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
-// head; scores/softmax/accumulation mirror the CPU oracle exactly (3 dot
-// passes — dot recomputation is deliberate: no per-call scratch, oracle-first).
+// head. Online softmax: one pass computes running max + sum (rescaled), the
+// second pass accumulates V. The old 3-pass form recomputed every dot 3×;
+// this is 2× dots. Numerically equivalent to the global-max CPU oracle
+// (A3 tolerance 2e-4); no per-call scratch, oracle-first.
 __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, const float *V,
                                  unsigned kv_heads, unsigned D, unsigned S, unsigned window,
                                  int global) {
@@ -376,28 +378,27 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
     const float *vb = V + static_cast<size_t>(kvh) * S * D;
     const float scale = rsqrtf(static_cast<float>(D));
 
-    float smax = -INFINITY;
+    // pass 1 — online max + sum exp (rescale when a new max arrives)
+    float m = -INFINITY;
+    float l = 0.0f;
     for (unsigned t = start; t < S; ++t) {
         const float *kt = kb + static_cast<size_t>(t) * D;
-        float acc = 0.0f;
+        float s = 0.0f;
         for (unsigned j = 0; j < D; ++j) {
-            acc += qh[j] * kt[j];
+            s += qh[j] * kt[j];
         }
-        acc *= scale;
-        if (acc > smax) {
-            smax = acc;
+        s *= scale;
+        if (s > m) {
+            const float rescale = __expf(m - s); // 0 when m == -INFINITY
+            l = l * rescale + 1.0f;
+            m = s;
+        } else {
+            l += __expf(s - m);
         }
     }
-    float sum = 0.0f;
-    for (unsigned t = start; t < S; ++t) {
-        const float *kt = kb + static_cast<size_t>(t) * D;
-        float acc = 0.0f;
-        for (unsigned j = 0; j < D; ++j) {
-            acc += qh[j] * kt[j];
-        }
-        sum += expf(acc * scale - smax);
-    }
-    const float inv = 1.0f / sum;
+    const float inv = 1.0f / l;
+
+    // pass 2 — output rows; dot scores are recomputed (cheaper than storing S)
     float *oh = out + static_cast<size_t>(h) * D;
     for (unsigned j = 0; j < D; ++j) {
         float acc = 0.0f;
@@ -407,7 +408,7 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
             for (unsigned d = 0; d < D; ++d) {
                 s += qh[d] * kt[d];
             }
-            const float p = expf(s * scale - smax) * inv;
+            const float p = __expf(s * scale - m) * inv;
             acc += p * vb[static_cast<size_t>(t) * D + j];
         }
         oh[j] = acc;
