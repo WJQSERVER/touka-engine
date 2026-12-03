@@ -585,7 +585,7 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
         return cuda_err("moe ids H2D", e);
     }
     k_moe_router_fp32<<<1, 1, 0, g_streams[stream_id]>>>(
-        g_wts_dev, reinterpret_cast<const float *>(cpu_buf_payload(router_logits)), g_ids_dev,
+        g_wts_dev, reinterpret_cast<const float *>(buf_payload(router_logits)), g_ids_dev,
         top_k);
     e = cudaMemsetAsync(g_moe_scratch, 0, H * sizeof(float), g_streams[stream_id]);
     if (e != cudaSuccess) {
@@ -593,11 +593,11 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
     }
     for (uint32_t k = 0; k < top_k; k++) {
         k_moe_expert_fp32<<<1, 1, I * sizeof(float), g_streams[stream_id]>>>(
-            g_moe_scratch, reinterpret_cast<const float *>(cpu_buf_payload(hidden)),
-            reinterpret_cast<const float *>(cpu_buf_payload(expert_ptrs[k])), g_wts_dev, g_ids_dev,
+            g_moe_scratch, reinterpret_cast<const float *>(buf_payload(hidden)),
+            reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])), g_wts_dev, g_ids_dev,
             hidden_size, intermediate_size);
     }
-    e = cudaMemcpyAsync(cpu_buf_payload(hidden), g_moe_scratch, H * sizeof(float),
+    e = cudaMemcpyAsync(buf_payload(hidden), g_moe_scratch, H * sizeof(float),
                         cudaMemcpyDeviceToDevice, g_streams[stream_id]);
     if (e != cudaSuccess) {
         return cuda_err("moe hidden D2D", e);
@@ -644,9 +644,9 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
     const unsigned threads = 256u;
     const unsigned blocks = static_cast<unsigned>((total + threads - 1) / threads);
     k_prefill_gemm_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
-        reinterpret_cast<float *>(cpu_buf_payload(out)),
-        reinterpret_cast<const float *>(cpu_buf_payload(w_packed)),
-        reinterpret_cast<const float *>(cpu_buf_payload(x_q8)), M, N, K);
+        reinterpret_cast<float *>(buf_payload(out)),
+        reinterpret_cast<const float *>(buf_payload(w_packed)),
+        reinterpret_cast<const float *>(buf_payload(x_q8)), M, N, K);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? TOUKA_OK : cuda_err("k_prefill_gemm_fp32 launch", e);
 }
@@ -697,10 +697,10 @@ touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k
     const unsigned threads = hq_u < 256u ? (hq_u != 0u ? hq_u : 1u) : 256u;
     const unsigned blocks = (hq_u + threads - 1u) / threads;
     k_attn_gqa3_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
-        reinterpret_cast<float *>(cpu_buf_payload(out)),
-        reinterpret_cast<const float *>(cpu_buf_payload(q)),
-        reinterpret_cast<const float *>(cpu_buf_payload(k_cache)),
-        reinterpret_cast<const float *>(cpu_buf_payload(v_cache)), num_kv_heads, head_dim, seq_len,
+        reinterpret_cast<float *>(buf_payload(out)),
+        reinterpret_cast<const float *>(buf_payload(q)),
+        reinterpret_cast<const float *>(buf_payload(k_cache)),
+        reinterpret_cast<const float *>(buf_payload(v_cache)), num_kv_heads, head_dim, seq_len,
         window_size, is_global ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? TOUKA_OK : cuda_err("k_attn_gqa3_fp32 launch", e);
