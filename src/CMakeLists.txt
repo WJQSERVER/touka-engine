@@ -42,5 +42,5 @@ add_library(touka_runtime STATIC runtime/backend_loader.c)
 target_include_directories(touka_runtime PUBLIC ${TOUKA_INCLUDE_DIR})
 target_link_libraries(touka_runtime PUBLIC touka_pal touka_util)
 
-add_executable(touka app/main.c)
-target_link_libraries(touka PRIVATE touka_runtime touka_loader touka_util touka_pal)
+add_executable(touka app/main.c app/cmd_ladder.c)
+target_link_libraries(touka PRIVATE touka_runtime touka_loader touka_util touka_pal touka_backend_cpu)

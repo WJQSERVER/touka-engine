@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""touka-engine Phase 2 — Tesla T4 runtime validation (Colab free tier).
+
+Usage (Colab notebook with a GPU runtime, Tesla T4):
+    !git clone https://github.com/WJQSERVER/touka-engine
+    %cd touka-engine
+    !python3 colab/t4_validate.py
+
+What it does:
+  1. sanity-checks nvcc + GPU (T4 expected, sm_75)
+  2. installs LLVM/Clang 23 (charter hard-lock) from the official release
+  3. builds the C23 host + tests with clang-23, runs ctest
+  4. builds libtouka_cuda.so with nvcc (plugin-only path, sm_75)
+  5. probes the NVIDIA driver through the host, loads the plugin and runs
+     the A3 consistency ladder (CUDA gemv vs CPU REFERENCE oracle) plus a
+     decode-style baseline benchmark
+
+Exit code 0 = all green (LADDER_RESULT pass=true).
+"""
+
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import urllib.request
+
+LLVM_VERSION = "23.1.0"
+LLVM_URL = (
+    f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/"
+    f"LLVM-{LLVM_VERSION}-Linux-X64.tar.xz"
+)
+
+
+def sh(cmd: str, check: bool = True) -> subprocess.CompletedProcess:
+    print(f"\n$ {cmd}", flush=True)
+    proc = subprocess.run(cmd, shell=True)
+    if check and proc.returncode != 0:
+        print(f"FAILED (exit {proc.returncode}): {cmd}", file=sys.stderr)
+        sys.exit(proc.returncode)
+    return proc
+
+
+def main() -> int:
+    print(f"== touka-engine T4 validation =="
+          f" python={platform.python_version()} machine={platform.machine()}")
+
+    # 1) environment sanity
+    sh("nvidia-smi")
+    sh("nvcc --version")
+
+    # 2) build tooling
+    sh("sudo apt-get update -qq")
+    sh("sudo apt-get install -y -qq ninja-build")
+    if not os.path.isdir("/tmp/llvm23"):
+        sh(f"wget -q {LLVM_URL} -O /tmp/llvm.tar.xz")
+        sh("mkdir -p /tmp/llvm23")
+        sh("tar -xJf /tmp/llvm.tar.xz -C /tmp/llvm23 --strip-components=1")
+        sh("rm -f /tmp/llvm.tar.xz")
+    os.environ["PATH"] = "/tmp/llvm23/bin:" + os.environ.get("PATH", "")
+    sh("clang-23 --version")
+
+    # 3) C23 host build + tests
+    sh("cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_BUILD_TYPE=Release")
+    sh("cmake --build build --parallel")
+    sh("ctest --test-dir build --output-on-failure")
+
+    # 4) CUDA plugin (sm_75) via nvcc — plugin-only, host stays CUDA-free
+    sh("cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release "
+       "-DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON "
+       "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler")
+    sh("cmake --build build-cuda --target touka_cuda --parallel")
+
+    plugin = "build-cuda/libtouka_cuda.so"
+    if not os.path.exists(plugin):
+        print(f"plugin missing: {plugin}", file=sys.stderr)
+        return 1
+
+    # 5) driver probe + plugin load check through the C23 host
+    sh(f"build/src/touka backends {plugin}")
+
+    # 6) A3 ladder: CUDA gemv vs CPU REFERENCE oracle + baseline benchmark
+    proc = sh(f"build/src/touka ladder {plugin} 1024 4096 200", check=False)
+    match = re.search(r"LADDER_RESULT (.*)", proc.stdout)
+    if match is None:
+        print("no LADDER_RESULT line found", file=sys.stderr)
+        return 1
+    result = json.loads(match.group(1))
+    print(json.dumps(result, indent=2))
+    if not result.get("pass"):
+        print("A3 ladder FAILED", file=sys.stderr)
+        return 1
+    print("\nT4 validation: ALL GREEN")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

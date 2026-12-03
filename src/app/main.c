@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
+// src/app/cmd_ladder.c — `touka ladder` subcommand (A3 ladder + gemv bench).
+int touka_cmd_ladder(int argc, char **argv);
+
 static int usage(const char *argv0) {
     fprintf(stderr,
             "touka-engine %s — cross-platform heterogeneous LLM inference (C23)\n"
@@ -18,11 +21,13 @@ static int usage(const char *argv0) {
             "  %s version              print version + tensor ABI level\n"
             "  %s verify <model-dir>   open a LAMQ repo, validate structure, list tensors\n"
             "  %s backends [plugin]    probe NVIDIA driver; optionally test-load a plugin\n"
+            "  %s ladder <plugin> [M] [K] [rounds]\n"
+            "                          A3 consistency ladder + gemv baseline vs CPU oracle\n"
             "\n"
             "planned (not yet implemented):\n"
             "  run / chat / serve / bench  (Phase 4)\n"
             "  pack                        (Phase 1 W2, test infrastructure)\n",
-            touka_version_string(), argv0, argv0, argv0);
+            touka_version_string(), argv0, argv0, argv0, argv0);
     return 2;
 }
 
@@ -111,6 +116,10 @@ int main(int argc, char **argv) {
                    (unsigned)caps.max_streams);
         }
         return 0;
+    }
+
+    if (strcmp(cmd, "ladder") == 0) {
+        return touka_cmd_ladder(argc, argv);
     }
 
     TOUKA_LOGE("command '%s' is not implemented in the Phase 1 skeleton", cmd);
