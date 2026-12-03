@@ -811,24 +811,29 @@ touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
     return TOUKA_OK;
 }
 
-// Persistent scratch for split-K attention (grown as needed).
-float *g_attn_scratch = nullptr;
-size_t g_attn_scratch_cap = 0;
+// Per-stream scratch for split-K attention (grown as needed). One slot per
+// stream so concurrent streams never clobber each other's partial states.
+float *g_attn_scratch[TOUKA_CUDA_MAX_STREAMS] = {};
+size_t g_attn_scratch_cap[TOUKA_CUDA_MAX_STREAMS] = {};
 
-touka_status_t attn_ensure_scratch(size_t need_floats) {
-    if (g_attn_scratch_cap >= need_floats) {
+touka_status_t attn_ensure_scratch(uint32_t stream_id, size_t need_floats) {
+    if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
+        set_err("attn scratch: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (g_attn_scratch_cap[stream_id] >= need_floats) {
         return TOUKA_OK;
     }
-    if (g_attn_scratch != nullptr) {
-        (void)cudaFree(g_attn_scratch);
-        g_attn_scratch = nullptr;
-        g_attn_scratch_cap = 0;
+    if (g_attn_scratch[stream_id] != nullptr) {
+        (void)cudaFree(g_attn_scratch[stream_id]);
+        g_attn_scratch[stream_id] = nullptr;
+        g_attn_scratch_cap[stream_id] = 0;
     }
-    const cudaError_t e = cudaMalloc(&g_attn_scratch, need_floats * sizeof(float));
+    const cudaError_t e = cudaMalloc(&g_attn_scratch[stream_id], need_floats * sizeof(float));
     if (e != cudaSuccess) {
         return cuda_err("attn scratch cudaMalloc", e);
     }
-    g_attn_scratch_cap = need_floats;
+    g_attn_scratch_cap[stream_id] = need_floats;
     return TOUKA_OK;
 }
 
@@ -889,6 +894,11 @@ void cuda_shutdown(void) {
     (void)cudaFree(g_wts_dev);
     g_wts_dev = nullptr;
     g_wts_cap = 0;
+    for (uint32_t i = 0; i < TOUKA_CUDA_MAX_STREAMS; i++) {
+        (void)cudaFree(g_attn_scratch[i]);
+        g_attn_scratch[i] = nullptr;
+        g_attn_scratch_cap[i] = 0;
+    }
     g_inited = false;
 }
 
@@ -1262,16 +1272,16 @@ touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k
         if (touka_mul_ovf((size_t)splits * hq_u, stride, &need)) {
             return TOUKA_ERR_RANGE;
         }
-        const touka_status_t sst = attn_ensure_scratch(need);
+        const touka_status_t sst = attn_ensure_scratch(stream_id, need);
         if (sst != TOUKA_OK) {
             return sst;
         }
         const unsigned chunk = (span + splits - 1u) / splits;
         k_attn_contig_partial<<<dim3(1u, splits), 256, 0, g_streams[stream_id]>>>(
-            g_attn_scratch, d_q, d_k, d_v, num_kv_heads, head_dim, seq_len, start, chunk,
-            static_cast<unsigned>(stride));
+            g_attn_scratch[stream_id], d_q, d_k, d_v, num_kv_heads, head_dim, seq_len, start,
+            chunk, static_cast<unsigned>(stride));
         k_attn_merge<<<(hq_u + 7u) / 8u, 256, 0, g_streams[stream_id]>>>(
-            d_out, g_attn_scratch, num_kv_heads, head_dim, splits,
+            d_out, g_attn_scratch[stream_id], num_kv_heads, head_dim, splits,
             static_cast<unsigned>(stride));
     } else {
         const size_t smem_bytes = static_cast<size_t>(hq) * head_dim * sizeof(float);
@@ -1456,17 +1466,17 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
     if (touka_mul_ovf((size_t)splits * hq, stride, &need)) {
         return -4;
     }
-    const touka_status_t sst = attn_ensure_scratch(need);
+    const touka_status_t sst = attn_ensure_scratch(0u, need);
     if (sst != TOUKA_OK) {
         return (int)sst;
     }
     const uint32_t chunk = ((S - start) + splits - 1u) / splits;
     const dim3 grid(1u, splits);
     k_attn_paged_partial<<<grid, 256, 0, g_streams[0]>>>(
-        g_attn_scratch, dQ, dKPages, dVPages, dBlockTable, KV, D, P, pages, start, S, chunk,
+        g_attn_scratch[0], dQ, dKPages, dVPages, dBlockTable, KV, D, P, pages, start, S, chunk,
         static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
-        dOut, g_attn_scratch, KV, D, splits, static_cast<unsigned>(stride));
+        dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();
 }
 
