@@ -2,30 +2,14 @@
 // GEMV bench: int8 dp4a via the plugin (mirrors llama.cpp's decode path).
 // Compare against the fp32 ladder numbers (touka ladder <plugin> gemv).
 // Usage: touka-gemv-bench <plugin.so> [M] [K] [iters]
+#include "touka/tensor_ops.h"
+
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-typedef struct touka_tensor_ops {
-    void *_pad[2];
-    const char *name;
-    int (*init)(int, uint64_t);
-    void (*shutdown)(void);
-    void *_caps[4];
-    void *_pin[2];
-    void *(*pinned_alloc)(size_t);
-    void (*pinned_free)(void *);
-    void *(*buf_alloc)(size_t, uint32_t);
-    void (*buf_free)(void *);
-    int (*h2d_async)(void *, size_t, const void *, size_t, uint32_t);
-    int (*d2h_async)(void *, void *, size_t, size_t, uint32_t);
-    int (*sync_stream)(uint32_t);
-    const char *(*last_error)(void);
-    void *operators[5]; // frozen vtable tail
-} vtable_t;
 
 typedef int (*gemv_i8_fn)(const int8_t *, const int8_t *, float *, uint32_t, uint32_t);
 typedef void *(*payload_fn)(void *);
@@ -66,11 +50,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "dlopen failed: %s\n", dlerror());
         return 2;
     }
-    const vtable_t *ops = *(const vtable_t **)dlsym(h, "touka_tensor_plugin");
+    const touka_tensor_ops_t *ops =
+        *(const touka_tensor_ops_t **)dlsym(h, "touka_tensor_plugin");
     gemv_i8_fn gemv_i8 = (gemv_i8_fn)dlsym(h, "touka_tensor_gemv_int8_dev");
     payload_fn payload_of = (payload_fn)dlsym(h, "touka_tensor_buf_payload");
     if (!ops || !gemv_i8 || !payload_of) {
         fprintf(stderr, "missing symbols (rebuild plugin)\n");
+        return 2;
+    }
+    if (!touka_tensor_ops_valid(ops)) {
+        fprintf(stderr, "plugin ABI mismatch (abi=%u size=%u)\n",
+                ops->abi_version, ops->struct_size);
         return 2;
     }
     if (ops->init(0, 0) != 0) {
