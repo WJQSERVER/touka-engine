@@ -37,7 +37,7 @@ Windows：从 [LLVM 23.1.0 release](https://github.com/llvm/llvm-project/release
 | Phase | 内容 | 状态 |
 |---|---|---|
 | 1 | C23 底座、PAL、lamq-loader、CPU 后端（REFERENCE/NATIVE）、tokenizer、格式规范 DRAFT、CI | ✅ 底座完成；W2 算子 oracle 4/5 落地（l18 待真实格式）+ 全链路冒烟 |
-| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | ⏳ |
+| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | 🚧 插件基建 + fp32 gemv **T4 实测 ALL GREEN**（A3 对拍 6.7e-06，naive 基线 6.5 GFLOP/s）；IMMA/量化内核待落地 |
 | 3 | Vulkan 后端（4 × SPIR-V，#embed 内嵌）、防 Swap pager、kslot 调度 | ⏳ |
 | 4 | DSpark、OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、CLI 完整化 | ⏳ |
 
@@ -51,7 +51,7 @@ CI：GitHub Actions 双平台（ubuntu-24.04 clang-23 / windows-2025 clang-23.1.
 | 单元 | json / loader（含路径穿越、sha256 负例）/ tokenizer / sha256（NIST 向量）/ cpu backend / smoke | ✅ 10 套件 |
 | A1 op 级 | REFERENCE oracle（gemv、gemm、GQA-3 attn、fused MoE）vs NATIVE/量化后端 | ✅ oracle 就位，NATIVE 待 AVX2 |
 | A2 模型级 | 全链路 mini-forward golden 快照（loader → gemv → attn → MoE） | ✅ |
-| A3 后端级 | cuda/vk vs cpu-native（T4/6650 XT 实测） | ⏳ Phase 2/3 |
+| A3 后端级 | cuda/vk vs cpu-native（T4/6650 XT 实测） | ✅ T4 首跑：CUDA fp32 gemv vs oracle `max_abs_diff=6.7e-06`（2026-12-03，`colab run --gpu T4 --timeout 600 colab/t4_validate.py`） |
 
 ## 目录结构
 
