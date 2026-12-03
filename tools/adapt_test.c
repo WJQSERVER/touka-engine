@@ -238,17 +238,36 @@ int main(int argc, char **argv) {
 
         // warmup + time FA
         for (int i = 0; i < 3; i++) {
-            (void)fa_attn((const float *)payload_of(dq), (const float *)payload_of(dk),
-                          (const float *)payload_of(dv), (float *)payload_of(do_fa), KV, D, S, 0);
+            const int rc = fa_attn((const float *)payload_of(dq),
+                                   (const float *)payload_of(dk),
+                                   (const float *)payload_of(dv),
+                                   (float *)payload_of(do_fa), KV, D, S, 0);
+            if (rc != 0) {
+                fprintf(stderr, "FA warmup launch failed rc=%d: %s\n", rc, ops->last_error());
+                return 2;
+            }
         }
-        ops->sync_stream(0);
+        if (ops->sync_stream(0) != TOUKA_OK) {
+            fprintf(stderr, "FA warmup sync failed: %s\n", ops->last_error());
+            return 2;
+        }
         const double t0 = now_s();
         const int ROUNDS = 20;
         for (int i = 0; i < ROUNDS; i++) {
-            (void)fa_attn((const float *)payload_of(dq), (const float *)payload_of(dk),
-                          (const float *)payload_of(dv), (float *)payload_of(do_fa), KV, D, S, 0);
+            const int rc = fa_attn((const float *)payload_of(dq),
+                                   (const float *)payload_of(dk),
+                                   (const float *)payload_of(dv),
+                                   (float *)payload_of(do_fa), KV, D, S, 0);
+            if (rc != 0) {
+                fprintf(stderr, "FA launch failed rc=%d (iter %d): %s\n", rc, i,
+                        ops->last_error());
+                return 2;
+            }
         }
-        ops->sync_stream(0);
+        if (ops->sync_stream(0) != TOUKA_OK) {
+            fprintf(stderr, "FA sync failed: %s\n", ops->last_error());
+            return 2;
+        }
         const double fa_us = (now_s() - t0) * 1e6 / ROUNDS;
 
         // streaming baseline (paged dev with identity table is not the same;
@@ -295,11 +314,25 @@ int main(int argc, char **argv) {
             if (d > max_abs) max_abs = d;
             if (fabs((double)want[i]) > scale_ref) scale_ref = fabs((double)want[i]);
         }
+        double chk = 0.0, chk_want = 0.0;
+        for (size_t i = 0; i < (size_t)HQ * D; i++) {
+            chk += fabs((double)got_fa[i]);
+            chk_want += fabs((double)want[i]);
+        }
         const double tol = 2e-3 * scale_ref;
         const double moved = (double)KV * S * D * 4.0 * 2.0;
         const double gbs = moved / (fa_us * 1e-6) / 1e9;
         printf("FA-TILE global KV=%u D=%u S=%u: %7.1f us  %6.1f GB/s  max_abs=%.3g (tol=%.3g) %s\n",
                KV, D, S, fa_us, gbs, max_abs, tol, max_abs <= tol ? "PASS" : "FAIL");
+        printf("FA-TILE checksum: got=%.6g want=%.6g (must be comparable, non-zero)\n", chk,
+               chk_want);
+        // physical sanity: T4 peak is ~320 GB/s; anything above it means the
+        // kernel did not read the data (launch failure / early exit).
+        if (gbs > 400.0) {
+            printf("FA-TILE: IMPLAUSIBLE bandwidth (%.1f GB/s > T4 peak) — treating as FAIL\n",
+                   gbs);
+            fails++;
+        }
         if (max_abs > tol) {
             fails++;
         }
