@@ -347,7 +347,7 @@ __global__ void k_gemv_int8_dp4a(const int8_t *__restrict__ w, const int8_t *__r
     int acc = (acc0 + acc1) + (acc2 + acc3);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffffu, acc, off, 32);
+        acc += (int)__shfl_xor_sync(0xffffffffu, (unsigned)acc, (unsigned)off, 32u);
     }
     if (lane == 0) {
         out[row] = (float)acc; // scale application happens at dequant (quant format TBD)
