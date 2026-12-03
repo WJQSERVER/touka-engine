@@ -97,6 +97,29 @@ int main(int argc, char **argv) {
     ops->h2d_async(dX8, 0, px, K, 0);
     ops->sync_stream(0);
 
+    // staging sanity: read the device buffers back and compare byte-for-byte
+    {
+        void *rw = ops->pinned_alloc(bytes_w8);
+        void *rx = ops->pinned_alloc(K);
+        if (!rw || !rx) {
+            fprintf(stderr, "OOM (staging check)\n");
+            return 2;
+        }
+        ops->d2h_async(rw, dW8, 0, bytes_w8, 0);
+        ops->d2h_async(rx, dX8, 0, K, 0);
+        ops->sync_stream(0);
+        size_t wbad = 0, xbad = 0;
+        for (size_t i = 0; i < bytes_w8; i++) {
+            if (((int8_t *)rw)[i] != a8[i]) wbad++;
+        }
+        for (uint32_t i = 0; i < K; i++) {
+            if (((int8_t *)rx)[i] != x8[i]) xbad++;
+        }
+        printf("staging check: w_bad=%zu/%zu x_bad=%zu/%u\n", wbad, bytes_w8, xbad, K);
+        ops->pinned_free(rw);
+        ops->pinned_free(rx);
+    }
+
     int8_t *dA8 = (int8_t *)payload_of(dW8);
     int8_t *dX8p = (int8_t *)payload_of(dX8);
     float *pO8 = (float *)payload_of(dO8);
