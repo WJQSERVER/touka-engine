@@ -64,6 +64,13 @@ static int read_buf(const touka_tensor_ops_t *ops, touka_buf_t b, size_t n_float
     }
     const touka_status_t st = ops->d2h_async(pin, b, 0, n_floats * sizeof(float), 0);
     if (st == TOUKA_OK) {
+        // Async D2H must complete before the host-side copy (the CPU backend is
+        // synchronous by construction; real async backends REQUIRE this sync —
+        // first proven necessary on the T4, max_abs_diff=18.8 without it).
+        if (ops->sync_stream(0) != TOUKA_OK) {
+            ops->pinned_free(pin);
+            return -1;
+        }
         memcpy(out, pin, n_floats * sizeof(float));
     }
     ops->pinned_free(pin);

@@ -7,6 +7,10 @@ Usage (Colab notebook with a GPU runtime, Tesla T4):
     %cd touka-engine
     !python3 colab/t4_validate.py
 
+Or one-shot from a machine with the colab CLI (the 2 GB LLVM download and
+the builds have long silent stretches — raise the silence timeout!):
+    colab run --gpu T4 --timeout 600 colab/t4_validate.py
+
 What it does:
   1. sanity-checks nvcc + GPU (T4 expected, sm_75)
   2. installs LLVM/Clang 23 (charter hard-lock) from the official release
