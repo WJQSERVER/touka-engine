@@ -632,42 +632,62 @@ __global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigne
     }
 }
 
-// One block per active expert (expert-sorted dispatch): 256 threads cooperate
-// on the FFN. Each dot keeps ascending index order, so results stay bit-exact
-// against the serial CPU oracle; per-expert outputs land in separate scratch
-// slots and k_moe_reduce_fp32 folds them with the router weights.
-__global__ void k_moe_expert_fp32(float *scratch, const float *hidden, const float *e,
-                                  unsigned H, unsigned I) {
-    extern __shared__ float act[];
-    const unsigned k_idx = blockIdx.x; // active expert slot
-    const unsigned tid = threadIdx.x;
-    const unsigned stride = blockDim.x;
-    const float *wg = e;
-    const float *wu = e + static_cast<size_t>(H) * I;
-    const float *wd = e + 2u * static_cast<size_t>(H) * I;
-
-    // gate/up: one thread per intermediate unit (ascending t within each dot)
-    for (unsigned i = tid; i < I; i += stride) {
-        float g = 0.0f;
-        float u = 0.0f;
-        const float *grow = wg + static_cast<size_t>(i) * H;
-        const float *urow = wu + static_cast<size_t>(i) * H;
-        for (unsigned t = 0; t < H; ++t) {
-            g += grow[t] * hidden[t];
-            u += urow[t] * hidden[t];
-        }
-        act[i] = (g / (1.0f + expf(-g))) * u; // silu(g) * u
+// Expert-sorted dispatch, full-card occupancy. Grid = (rows_per_expert, top_k):
+// every warp owns one row of the gate/up/down matrices and splits it across
+// its 32 lanes, so a warp's global read is a single coalesced 128 B transaction
+// (the old code had one thread walking H with a 2 KiB stride per lane).
+// gate/up epilogue writes act[] to global scratch (it must be visible to the
+// down pass across blocks); the down rows are then reduced with router weights.
+__global__ void k_moe_gateup(const float *hidden, const float *e, float *act,
+                             unsigned H, unsigned I) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps_per_block = blockDim.x >> 5;
+    const unsigned row = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (row >= I) {
+        return;
     }
-    __syncthreads();
-    // down: one thread per output column; writes its own slot (no cross-block race)
-    float *dst = scratch + static_cast<size_t>(k_idx) * H;
-    for (unsigned j = tid; j < H; j += stride) {
-        float acc = 0.0f;
-        const float *drow = wd + static_cast<size_t>(j) * I;
-        for (unsigned i = 0; i < I; ++i) {
-            acc += drow[i] * act[i];
-        }
-        dst[j] = acc;
+    const float *wg = e; // one launch per expert: buffer already offset
+    const float *grow = wg + static_cast<size_t>(row) * H;
+    const float *urow = grow + static_cast<size_t>(H) * I;
+
+    float g = 0.0f;
+    float u = 0.0f;
+    for (unsigned t = lane; t < H; t += 32u) {
+        const float hv = hidden[t];
+        g += grow[t] * hv;
+        u += urow[t] * hv;
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffffu, g, (int)off, 32);
+        u += __shfl_xor_sync(0xffffffffu, u, (int)off, 32);
+    }
+    if (lane == 0u) {
+        act[row] = (g / (1.0f + expf(-g))) * u; // silu(g) * u, matches the oracle
+    }
+}
+
+__global__ void k_moe_down(const float *act, const float *e, float *scratch,
+                           unsigned H, unsigned I) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps_per_block = blockDim.x >> 5;
+    const unsigned row = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (row >= H) {
+        return;
+    }
+    float *dst = scratch; // per-expert slot, already offset by the caller
+    const float *drow = e + (2u * static_cast<size_t>(H) * I) + static_cast<size_t>(row) * I;
+    const float *a = act;
+    float acc = 0.0f;
+    for (unsigned i = lane; i < I; i += 32u) {
+        acc += drow[i] * a[i];
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, (int)off, 32);
+    }
+    if (lane == 0u) {
+        dst[row] = acc;
     }
 }
 
@@ -685,7 +705,9 @@ __global__ void k_moe_reduce_fp32(float *hidden, const float *scratch, const flo
 
 // Persistent device scratch for the MoE oracle path (grown as needed).
 float *g_moe_scratch = nullptr;
-size_t g_moe_scratch_cap = 0; // floats
+size_t g_moe_scratch_cap = 0; // floats (top_k * H)
+float *g_moe_act = nullptr;   // top_k * I activation scratch
+size_t g_moe_act_cap = 0;
 unsigned *g_ids_dev = nullptr;
 size_t g_ids_cap = 0;
 float *g_wts_dev = nullptr;
@@ -708,6 +730,23 @@ touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
             return cuda_err("moe scratch cudaMalloc", e);
         }
         g_moe_scratch_cap = slots;
+    }
+    size_t act_slots = 0;
+    if (touka_mul_ovf(I, top_k, &act_slots)) {
+        set_err("moe act geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    if (g_moe_act_cap < act_slots) {
+        if (g_moe_act != nullptr) {
+            (void)cudaFree(g_moe_act);
+            g_moe_act = nullptr;
+            g_moe_act_cap = 0;
+        }
+        const cudaError_t e = cudaMalloc(&g_moe_act, act_slots * sizeof(float));
+        if (e != cudaSuccess) {
+            return cuda_err("moe act cudaMalloc", e);
+        }
+        g_moe_act_cap = act_slots;
     }
     if (g_ids_cap < top_k) {
         if (g_ids_dev != nullptr) {
@@ -841,6 +880,9 @@ void cuda_shutdown(void) {
     (void)cudaFree(g_moe_scratch);
     g_moe_scratch = nullptr;
     g_moe_scratch_cap = 0;
+    (void)cudaFree(g_moe_act);
+    g_moe_act = nullptr;
+    g_moe_act_cap = 0;
     (void)cudaFree(g_ids_dev);
     g_ids_dev = nullptr;
     g_ids_cap = 0;
@@ -1100,14 +1142,26 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
     k_moe_router_fp32<<<1, 1, 0, g_streams[stream_id]>>>(
         g_wts_dev, reinterpret_cast<const float *>(buf_payload(router_logits)), g_ids_dev,
         top_k);
-    // Expert-sorted dispatch: all active experts in one grid, one block each;
-    // outputs go to independent slots, then a small reduce folds them in order.
+    // Expert-sorted dispatch: one grid covers every active expert; each block
+    // carries 8 warps (one row per warp).
     const float *d_hidden = reinterpret_cast<const float *>(buf_payload(hidden));
+    const unsigned warps_per_block = 8u;
+    const unsigned rows_per_block = warps_per_block;
+    const unsigned gx = (intermediate_size + rows_per_block - 1u) / rows_per_block;
+    // expert_ptrs[k] is the k-th expert buffer allocated by the caller; the
+    // kernel addresses one expert per grid.y slice, so launch once per expert
+    // set is unnecessary — but the pointers differ, so keep one launch per
+    // expert (still fully occupied) and share the act scratch layout.
     for (uint32_t k = 0; k < top_k; k++) {
-        k_moe_expert_fp32<<<1, 256, I * sizeof(float), g_streams[stream_id]>>>(
-            g_moe_scratch + static_cast<size_t>(k) * H, d_hidden,
+        const dim3 grid(gx, 1);
+        k_moe_gateup<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
+            d_hidden, reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])),
+            g_moe_act, hidden_size, intermediate_size);
+        const unsigned gxd = (hidden_size + rows_per_block - 1u) / rows_per_block;
+        k_moe_down<<<dim3(gxd, 1), warps_per_block * 32u, 0, g_streams[stream_id]>>>(
+            g_moe_act,
             reinterpret_cast<const float *>(buf_payload(expert_ptrs[k])),
-            hidden_size, intermediate_size);
+            g_moe_scratch + static_cast<size_t>(k) * H, hidden_size, intermediate_size);
     }
     k_moe_reduce_fp32<<<1, 256, 0, g_streams[stream_id]>>>(
         reinterpret_cast<float *>(buf_payload(hidden)), g_moe_scratch, g_wts_dev, top_k,
