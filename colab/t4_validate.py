@@ -67,9 +67,19 @@ def main() -> int:
     sh("nvcc --version")
 
     # 2) build tooling (glslc/libvulkan-dev let the VK backend build with embedded SPIR-V;
-    #    mesa-vulkan-drivers provides lavapipe — the T4 VM has no NVIDIA Vulkan ICD)
+    #    mesa-vulkan-drivers provides lavapipe — the T4 VM may have no NVIDIA Vulkan ICD)
     sh("sudo apt-get update -qq")
     sh("sudo apt-get install -y -qq ninja-build glslc libvulkan-dev vulkan-tools mesa-vulkan-drivers")
+    # diagnostics: what does the loader actually see?
+    sh("ldconfig -p | grep -E 'libcuda|libvulkan' || true")
+    sh("ls /usr/share/vulkan/icd.d/ 2>/dev/null || true")
+    sh("vulkaninfo --summary 2>&1 | head -40 || true")
+    sh("nvidia-smi --query-gpu=driver_version --format=csv,noheader || true")
+    # best-effort: install the NVIDIA Vulkan ICD matching the driver (if packaged)
+    drv = os.popen("nvidia-smi --query-gpu=driver_version --format=csv,noheader").read().strip()
+    major = drv.split(".")[0] if drv else ""
+    if major:
+        sh(f"sudo apt-get install -y -qq libnvidia-glvk-{major} 2>&1 | tail -2 || true")
     if not os.path.isdir("/tmp/llvm23"):
         sh(f"wget -q {LLVM_URL} -O /tmp/llvm.tar.xz")
         sh("mkdir -p /tmp/llvm23")

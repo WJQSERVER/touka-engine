@@ -54,10 +54,14 @@ touka_status_t touka_backend_probe_nvidia(bool *out_available) {
     void *handle = nullptr;
     const touka_status_t st = touka_pal_dlopen(touka_backend_cuda_driver_name(), &handle);
     if (st != TOUKA_OK) {
+        TOUKA_LOGD("nvidia probe: cannot load %s (status=%s) -> driver unavailable",
+                   touka_backend_cuda_driver_name(), touka_status_str(st));
         return TOUKA_OK; // no driver: not an error (charter §3.3 routing rule)
     }
     void *sym = nullptr;
     if (touka_pal_dlsym(handle, "cuDeviceGetCount", &sym) != TOUKA_OK) {
+        TOUKA_LOGW("nvidia probe: %s loaded but cuDeviceGetCount symbol missing",
+                   touka_backend_cuda_driver_name());
         return TOUKA_OK;
     }
     // int cuDeviceGetCount(int *count) — CUDA driver API, returns CUresult(0 = success).
