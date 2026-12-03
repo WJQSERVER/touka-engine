@@ -6,6 +6,7 @@ add_library(touka_util STATIC
     util/status.c
     util/version.c
     util/budget.c
+    util/planner.c
     util/sha256.c)
 target_include_directories(touka_util PUBLIC ${TOUKA_INCLUDE_DIR})
 target_link_libraries(touka_util PUBLIC touka_pal)
@@ -24,6 +25,10 @@ add_library(touka_loader STATIC
     loader/tokenizer.c)
 target_include_directories(touka_loader PUBLIC ${TOUKA_INCLUDE_DIR})
 target_link_libraries(touka_loader PUBLIC touka_pal touka_util)
+
+add_library(touka_pager STATIC pager/kslot.c)
+target_include_directories(touka_pager PUBLIC ${TOUKA_INCLUDE_DIR})
+target_link_libraries(touka_pager PUBLIC touka_util)
 
 add_library(touka_backend_cpu STATIC backends/cpu/cpu_backend.c)
 target_include_directories(touka_backend_cpu PUBLIC ${TOUKA_INCLUDE_DIR})

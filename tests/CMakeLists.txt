@@ -1,7 +1,7 @@
 function(touka_add_test name)
     add_executable(${name} ${name}.c)
     target_link_libraries(${name} PRIVATE touka_util touka_pal touka_loader touka_backend_cpu
-                                          touka_testutil touka_runtime)
+                                          touka_testutil touka_runtime touka_pager)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -16,6 +16,7 @@ touka_add_test(test_cpu_attn)
 touka_add_test(test_cpu_moe)
 touka_add_test(test_mini_forward)
 touka_add_test(test_backend_loader)
+touka_add_test(test_kslot)
 
 if(TARGET touka_vk)
     touka_add_test(test_vk_backend)
