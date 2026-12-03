@@ -17,6 +17,11 @@ touka_add_test(test_cpu_moe)
 touka_add_test(test_mini_forward)
 touka_add_test(test_backend_loader)
 
+if(TARGET touka_vk)
+    touka_add_test(test_vk_backend)
+    target_link_libraries(test_vk_backend PRIVATE touka_vk)
+endif()
+
 # Test plugin exercising the host-side dlopen/ABI machinery (no CUDA needed).
 add_library(touka_fake_plugin MODULE fake_plugin.c)
 target_link_libraries(touka_fake_plugin PRIVATE touka_backend_cpu)

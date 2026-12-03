@@ -32,6 +32,21 @@ if(UNIX)
     target_link_libraries(touka_backend_cpu PUBLIC m) # expf/sqrtf
 endif()
 
+# Built-in Vulkan compute backend (charter §3.3). Optional: skipped when the
+# host has no Vulkan SDK/loader so plain CI stays green; lavapipe and real
+# GPUs exercise it locally.
+option(TOUKA_BUILD_VK "Build the built-in Vulkan backend (needs the Vulkan SDK)" ON)
+if(TOUKA_BUILD_VK AND NOT TOUKA_PLUGIN_ONLY)
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND)
+        add_library(touka_vk STATIC backends/vk/vk_backend.c)
+        target_include_directories(touka_vk PUBLIC ${TOUKA_INCLUDE_DIR})
+        target_link_libraries(touka_vk PUBLIC touka_pal touka_util Vulkan::Vulkan)
+    else()
+        message(STATUS "Vulkan SDK not found — touka_vk disabled (TOUKA_BUILD_VK=ON ignored)")
+    endif()
+endif()
+
 add_library(touka_testutil STATIC
     testutil/fake_model.c
     testutil/tmpdir.c)
