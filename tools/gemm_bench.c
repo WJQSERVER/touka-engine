@@ -154,15 +154,18 @@ int main(int argc, char **argv) {
     touka_buf_t bw = want_i8 ? bw_i8 : ops->buf_alloc(w_elems * 4, 0);
     touka_buf_t bx = ops->buf_alloc(x_elems * 4, 0);
     touka_buf_t bo = ops->buf_alloc(o_elems * 4, 0);
-    void *pw = ops->pinned_alloc(w_elems * 4);
+    void *pw = want_i8 ? nullptr : ops->pinned_alloc(w_elems * 4);
     void *px = ops->pinned_alloc(x_elems * 4);
-    if (bw == nullptr || bx == nullptr || bo == nullptr || pw == nullptr || px == nullptr) {
+    if (bw == nullptr || bx == nullptr || bo == nullptr || px == nullptr ||
+        (!want_i8 && pw == nullptr)) {
         fprintf(stderr, "allocation failed: %s\n", ops->last_error());
         return 2;
     }
-    memcpy(pw, w, w_elems * 4);
+    if (!want_i8) {
+        memcpy(pw, w, w_elems * 4);
+    }
     memcpy(px, x, x_elems * 4);
-    if (ops->h2d_async(bw, 0, pw, w_elems * 4, 0) != 0 ||
+    if ((!want_i8 && ops->h2d_async(bw, 0, pw, w_elems * 4, 0) != 0) ||
         ops->h2d_async(bx, 0, px, x_elems * 4, 0) != 0 || ops->sync_stream(0) != 0) {
         fprintf(stderr, "h2d failed: %s\n", ops->last_error());
         return 2;
