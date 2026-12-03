@@ -811,24 +811,12 @@ __global__ void k_lin_attn_multi(float *out, const float *q, const float *k,
             }
             const float *qh = q + t * qstride + static_cast<size_t>(h) * D;
             float *oh = out + t * qstride + static_cast<size_t>(h) * D;
-            // warp-split readout: each warp owns 4 rows (D/8), lanes reduce
-            // across columns, so the 128-deep dot runs 8x in parallel.
-            const unsigned warps = blockDim.x >> 5;
-            const unsigned rows_per_warp = D / warps;
-            const unsigned r0 = warp * rows_per_warp;
-            const unsigned r1 = (r0 + rows_per_warp < D) ? r0 + rows_per_warp : D;
+            // Readout: each lane owns 4 output columns and walks the D state rows.
+            // A warp-split would need a cross-warp reduction per column, and at
+            // this size the extra __syncthreads costs more than the parallel win.
             for (unsigned i = 0; i < per_lane; ++i) {
                 const unsigned c = lane + i * 32u;
                 float acc = 0.0f;
-                for (unsigned r = r0; r < r1; ++r) {
-                    acc += smem[static_cast<size_t>(r) * D + c] * qh[r];
-                }
-                // warp-reduce: each lane has a partial for column c
-                // but we need the FULL dot (all D rows), not just this warp's rows.
-                // Solution: store partial in shared, then one warp reduces.
-                // For now keep the simple per-lane version (correct; the warp-split
-                // would need a cross-warp reduction that is not worth the sync).
-                acc = 0.0f;
                 for (unsigned r = 0; r < D; ++r) {
                     acc += smem[static_cast<size_t>(r) * D + c] * qh[r];
                 }
