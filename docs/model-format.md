@@ -80,15 +80,71 @@ slide 909 µs / global 938 µs（原 3-pass 553 ms / 2.21 s，~600–2360×）�
 128K 分页 attention（block table + 3-head 共享 K/V + split-K）10.92 ms / 98.4 GB/s，
 known-answer 对拍 PASS。CUDA 5 算子 + VK 5 算子 A3 ladder 全 PASS。
 
-### 5.2 位流布局（DRAFT-TBD，待官方仓库对拍）
+### 5.2 KV cache 量化格式 K8V4（DRAFT v2，2026-12）
+
+**为什么必须量化**（charter 128K 的硬约束，不是可选项）：
+
+| 格式 | 128K × 8 kv heads × D=128 × 32 层 | 能否装进 16 GB T4 |
+|---|---|---|
+| fp32 | **32.0 GiB** | ❌（权重已占 ~9.5 GB） |
+| K8V4（K int8 / V int4） | **6.0 GiB** | ✅（预算 ~6.5 GiB） |
+
+#### 5.2.1 内存布局
+
+```
+k_pool      : [KV][pages][P][D]        int8       K（对称量化，per-page scale）
+v_pool      : [KV][pages][P][D/2]      uint8      V（每字节 2 个 int4，低半字节在前）
+page_scale  : [KV][pages][2]           fp32       [0]=k_scale, [1]=v_scale
+block_table : [KV][pages]              int32      逻辑页 → 物理页（-1 = 未映射/已换出）
+```
+
+- **页粒度 `P`**：16 tokens（与冷专家分页 `TOUKA_COLD_PAGE_ALIGN` 同源思路，便于统一换出）。
+- **量化方式**：per (kv head, page) 对称量化。K 用 `int8 [-127, 127]`，V 用 `int4 [-8, 7]`
+  （补码），scale = `amax / 127` 与 `amax / 7`。
+- **GQA-3**：3 个 query head 共享同一 kv head 的物理页，读取只发生一次。
+- **反量化位置**：K 在 score epilogue 乘 `k_scale`（内层循环保持纯整型→float FMA）；
+  V 在整个 token 循环结束后一次性乘 `v_scale`（每 token 只做一次移位+掩码解包）。
+
+#### 5.2.2 为什么不是 LUT/码本路径
+
+4-bit **权重**（trellis）适合码本 + DP4A，因为权重矩阵大、LUT 查表可摊薄。
+4-bit **KV cache** 则是每 token 一次小向量操作，码本查表会把 shared memory 访存
+变成新的瓶颈；直接补码 int4 解包（`>>4` / `&0xF`）只有两条整数指令，更贴近带宽上限。
+
+#### 5.2.3 验证与实测
+
+- 工具：`tools/k8v4_test.c` → 分别报告 **pack_err**（打包/解包+注意力代数 vs 反量化 oracle，
+  容差 2e-3 相对）与 **quant_delta**（量化本身带来的偏差，单列不判 FAIL）。
+- 位置：Colab T4 全量验证第 5f 步（`colab/t4_validate.py`）。
+- 与 fp32 分页路径共用同一个 split-K/merge 与 block-table 语义。
+
+### 5.3 Trellis 权重位流（DRAFT-TBD）
 
 - 码本条目数：`4096`（`TOUKA_TRELLIS_CODEBOOK`）；码本驻留 shared memory，dequant 时按
   nibble 查表展开到 int8，再做 DP4A 点积。
-- 位流排布按 Subgroup 重排以支持 128-bit uvec4 合并读取（charter §6）—— 具体排布参数
-  （每层 group size、scale/zero-point 位置、nibble 顺序、尾部 padding）待真实权重对拍后写入本节。
-- K8V4 KV 布局沿用 Inkwell 16-row paired head-major（charter §6）。
-- 在布局定稿前：CPU REFERENCE oracle 为唯一正确性基准；任何新内核必须 bit-exact 对拍
+- 具体排布参数（每层 group size、scale/zero-point 位置、nibble 顺序、尾部 padding）
+  待真实权重对拍后写入本节。
+- 在布局定稿前：CPU REFERENCE oracle 为唯一正确性基准；任何新内核必须对拍
   `trellis_gemv` / `prefill_gemm_idot` / `attn_k8v4_gqa3` / `trellis_moe_fused`。
+
+### 5.4 packed 权重头（已实现，ABI v1 不变）
+
+`trellis_gemv` / `prefill_gemm_idot` 的 `w_packed` 支持自描述头，**无头则按 fp32 旧路径**：
+
+```
+offset 0  : magic   u32  0x51385154 ("TQ8Q")
+offset 4  : version u32  = 1
+offset 8  : dtype   u32  = 1 (INT8)
+offset 12 : M       u32  行数（输出维度）
+offset 16 : K       u32  归约维度
+offset 20 : data_off u32 int8 载荷字节偏移（M*K 字节）
+offset 24 : scale_off u32 fp32 per-row scale 偏移（M 个）
+offset 28 : flags   u32  必须为 0
+offset 32..63: reserved
+```
+
+有头 → `prefill_gemm_idot` 走 IMMA（int32 累加，数学无条件精确）+ per-token 在线激活量化；
+`trellis_gemv` 走 DP4A。无头 → 回退 fp16 HMMA / fp32 GEMV，行为与之前逐位一致。
 
 ## 6. 校验与安全
 
