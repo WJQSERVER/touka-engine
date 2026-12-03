@@ -177,7 +177,11 @@ int main(int argc, char **argv) {
             experts[(size_t)e * expert_floats + i] = rnd_unit() * 0.02f;
         }
     }
-    uint32_t ids[8] = {1u, 5u, 17u, 42u, 63u, 88u, 101u, 119u};
+    // Expert ids must stay inside the expert count the caller asked for.
+    uint32_t ids[8];
+    for (uint32_t k = 0; k < TOPK; k++) {
+        ids[k] = (E <= 8u) ? k : (uint32_t)((k * (E - 1u)) / (TOPK - 1u));
+    }
 
     // ---- oracle (fp32) and oracle (quantized semantics) ----
     float *want_f32 = xmalloc((size_t)H * 4);
