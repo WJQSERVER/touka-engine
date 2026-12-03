@@ -70,6 +70,11 @@ touka_status_t cuda_err(const char *what, cudaError_t e) {
     return e == cudaErrorMemoryAllocation ? TOUKA_ERR_NOMEM : TOUKA_ERR_IO;
 }
 
+size_t buf_size(touka_buf_t buf) {
+    const auto *b = static_cast<const touka_buf_s *>(buf);
+    return b != nullptr ? b->size : 0u;
+}
+
 unsigned char *buf_payload(touka_buf_t buf) {
     auto *b = static_cast<touka_buf_s *>(buf);
     return static_cast<unsigned char *>(b->dev_base) + TOUKA_CUDA_HDR_BYTES;
@@ -1369,12 +1374,7 @@ touka_status_t cuda_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_bu
         set_err("gemv: degenerate dims (M=%u K=%u)", M, K);
         return TOUKA_ERR_INVALID_ARG;
     }
-    const size_t w_bytes = static_cast<size_t>(M) * K * sizeof(float);
     touka_status_t st = buf_check(out, 0, static_cast<size_t>(M) * sizeof(float));
-    if (st != TOUKA_OK) {
-        return st;
-    }
-    st = buf_check(w_packed, 0, w_bytes);
     if (st != TOUKA_OK) {
         return st;
     }
@@ -1382,14 +1382,22 @@ touka_status_t cuda_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_bu
     if (st != TOUKA_OK) {
         return st;
     }
+    // w_packed is either a legacy fp32 matrix or a packed int8 payload (which is
+    // smaller), so validate against the buffer's actual size and let the packed
+    // header / fp32 path decide what is really needed.
+    const size_t w_f32_bytes = static_cast<size_t>(M) * K * sizeof(float);
+    st = buf_check(w_packed, 0, 1u); // handle validity only
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    const size_t w_bytes = buf_size(w_packed);
     // ---- packed int8 weights: DP4A decode GEMV (T1-2). The decode path is
     // memory bound, so the moved bytes decide the speed: int8 weights are 4x
     // smaller than fp32 and __dp4a does the dot natively. K must be a multiple
     // of 16 for the int4-word loop; anything else falls back to fp32.
     const void *wp = buf_payload(w_packed);
-    const size_t wp_bytes = static_cast<size_t>(M) * K * sizeof(float);
     touka_pack_hdr ph{};
-    if (pack_hdr_read(wp, wp_bytes, &ph) && ph.M == M && ph.K == K && (K & 15u) == 0u) {
+    if (pack_hdr_read(wp, w_bytes, &ph) && ph.M == M && ph.K == K && (K & 15u) == 0u) {
         const size_t w8_bytes = static_cast<size_t>(M) * K;
         if (g_prefill_w8_cap < w8_bytes) {
             (void)cudaFree(g_prefill_w8);
@@ -1456,6 +1464,10 @@ touka_status_t cuda_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_bu
         return ierr == cudaSuccess ? TOUKA_OK : cuda_err("trellis_gemv int8 path", ierr);
     }
 
+    if (w_bytes < w_f32_bytes) {
+        set_err("gemv: w_packed holds %zu bytes, fp32 path needs %zu", w_bytes, w_f32_bytes);
+        return TOUKA_ERR_RANGE;
+    }
     const unsigned threads = 256u;
     const unsigned blocks = (M + threads - 1u) / threads;
     k_trellis_gemv_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
@@ -1580,21 +1592,21 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
     if (st != TOUKA_OK) {
         return st;
     }
-    st = buf_check(w_packed, 0, w_bytes);
-    if (st != TOUKA_OK) {
-        return st;
-    }
     st = buf_check(x_q8, 0, x_bytes);
     if (st != TOUKA_OK) {
         return st;
     }
+    st = buf_check(w_packed, 0, 1u); // handle validity only; size checked below
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    const size_t w_buf_bytes = buf_size(w_packed);
     // ---- packed int8 weights: IMMA on tensor cores, exactly as the ABI name
     // (prefill_gemm_idot / x_q8) always promised. The header decides; legacy
     // fp32 buffers fall through to the fp16 HMMA path unchanged.
     const void *wp = buf_payload(w_packed);
-    const size_t wp_bytes = static_cast<size_t>(M) * K * sizeof(float);
     touka_pack_hdr ph{};
-    if (pack_hdr_read(wp, wp_bytes, &ph) && ph.M == M && ph.K == K) {
+    if (pack_hdr_read(wp, w_buf_bytes, &ph) && ph.M == M && ph.K == K) {
         const unsigned bm = (M + IMMA_BM - 1u) / IMMA_BM;
         const unsigned bn = (N + IMMA_BN - 1u) / IMMA_BN;
         const size_t w8_bytes = static_cast<size_t>(M) * K;
@@ -1667,6 +1679,10 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
         return ierr == cudaSuccess ? TOUKA_OK : cuda_err("prefill int8 path", ierr);
     }
 
+    if (w_buf_bytes < w_bytes) {
+        set_err("gemm: w_packed holds %zu bytes, fp32 path needs %zu", w_buf_bytes, w_bytes);
+        return TOUKA_ERR_RANGE;
+    }
     const dim3 grid((M + GEMM_BM - 1u) / GEMM_BM, (N + GEMM_BN - 1u) / GEMM_BN);
     k_prefill_gemm_fp16<<<grid, 256u, 0, g_streams[stream_id]>>>(
         reinterpret_cast<float *>(buf_payload(out)),
