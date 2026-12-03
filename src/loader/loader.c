@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Zero-conversion LAMQ repository loader. See include/touka/loader.h.
 #include "touka/loader.h"
 #include "touka/json_scan.h"

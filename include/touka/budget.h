@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — hard RAM watermark planner (charter §5.1, 零 Swap 铁律).
 #ifndef TOUKA_BUDGET_H
 #define TOUKA_BUDGET_H

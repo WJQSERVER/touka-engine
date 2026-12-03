@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — deterministic fake model writer (test infrastructure).
 // Produces a structurally valid LAMQ repo (split.json + weights.safetensors)
 // with analytically known contents, for loader and backend known-answer tests.

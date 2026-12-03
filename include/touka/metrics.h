@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — runtime metrics counters (plan v1.1 P1-6).
 // The charter acceptance numbers (cold-read MB/tok, kslot hit rate, H2D bytes,
 // "swap delta == 0") must be backed by these counters, not by vibes.

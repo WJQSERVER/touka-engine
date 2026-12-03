@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — platform abstraction layer (charter §2.2 "touka_pal.h").
 // OS primitive families: file mapping, page locking, memory probing,
 // dynamic library loading, aligned host ("pinned") memory, threads/mutexes.

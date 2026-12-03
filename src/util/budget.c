@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Hard RAM watermark (charter §5.1, 零 Swap 铁律):
 //   engine_ram_cap = MemAvailable - max(2.5 GiB, 0.20 * TotalPhysicalRAM)
 #include "touka/budget.h"

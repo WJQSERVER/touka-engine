@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — zero-dependency leveled logging (plan v1.1 P1-6).
 #ifndef TOUKA_LOG_H
 #define TOUKA_LOG_H

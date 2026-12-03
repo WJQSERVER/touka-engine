@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // CPU tensor backend — first complete implementer of the frozen tensor ABI v1.
 // Doubles as the REFERENCE oracle for the A1/A2/A3 consistency ladder
 // (plan v1.1 §1). Operators land in Phase 1 W2; infrastructure is complete.

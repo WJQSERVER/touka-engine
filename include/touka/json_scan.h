@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — minimal, allocation-free JSON scanner.
 //
 // Scope: strictly what split.json and safetensors headers need. Spans point

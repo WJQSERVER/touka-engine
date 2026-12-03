@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — shared status codes. Every cross-module call returns one of
 // these (plan v1.1 §2: error propagation is part of the frozen ABI contract).
 #ifndef TOUKA_STATUS_H

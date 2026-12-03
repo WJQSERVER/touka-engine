@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — charter-frozen compile-time constants (C23 constexpr, §2.2).
 // Each translation unit gets its own internal copy (static linkage by design).
 #ifndef TOUKA_CONSTANTS_H

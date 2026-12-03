@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Shared test assertion helper.
 #ifndef TOUKA_TEST_UTIL_H
 #define TOUKA_TEST_UTIL_H

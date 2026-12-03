@@ -67,3 +67,8 @@ docs/             model-format.md（DRAFT 规范）
 - **D3** HTTP/SSE 零依赖手写。
 - **D4** Tensor 虚表 ABI 在 Phase 1 冻结（含 pinned 内存、vram_query、get_caps、
   错误传播、abi_version/struct_size 校验），CPU 后端为第一个完整实现者。
+
+## 许可证
+
+AGPL-3.0-or-later（GNU Affero 通用公共许可证 v3 或更高版本），全文见
+[LICENSE](LICENSE)。

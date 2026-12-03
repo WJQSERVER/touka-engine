@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Deterministic fake LAMQ repo writer (see include/touka/fake_model.h).
 #include "touka/fake_model.h"
 #include "touka/status.h"

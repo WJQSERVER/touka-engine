@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — zero-conversion LAMQ model repository loader (charter §3.1).
 //
 // Layout-descriptor driven (plan v1.1 §1 R1 mitigation): tensor placement and

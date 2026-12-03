@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — frozen tensor backend ABI, version 1 (plan v1.1 §2).
 //
 // This is the unified pure-C vtable contract between the C23 host runtime and

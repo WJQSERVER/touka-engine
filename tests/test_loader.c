@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // End-to-end loader tests: fake repo round trip, tensor spot checks, path
 // traversal rejection, security policy unit tests.
 #include "test_util.h"

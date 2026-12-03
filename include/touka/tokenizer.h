@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — tokenizer (plan v1.1 P0-2).
 //
 // Phase 1 skeleton: byte-level identity codec (id < 256 == byte value).

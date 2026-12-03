@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Cross-platform temp-dir helpers for tests and tools.
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN

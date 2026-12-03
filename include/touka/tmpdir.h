@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — cross-platform temp-dir helpers for tests and tools.
 #ifndef TOUKA_TMPDIR_H
 #define TOUKA_TMPDIR_H

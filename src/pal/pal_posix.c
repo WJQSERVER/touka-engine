@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // POSIX implementation of touka_pal (charter §2.2). Linux is the reference
 // platform; other POSIX systems compile but are not charter acceptance targets.
 #define _DEFAULT_SOURCE 1

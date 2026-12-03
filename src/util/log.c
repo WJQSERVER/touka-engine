@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Zero-dependency leveled logging to stderr. POSIX paths use flockfile for
 // atomicity; Windows single-thread logging is acceptable for the Phase 1
 // skeleton (runtime is single-writer) — revisit with PAL mutex in W2.

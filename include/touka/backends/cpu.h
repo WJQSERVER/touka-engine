@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — built-in CPU tensor backend.
 // First complete implementer of the frozen tensor ABI v1 and the REFERENCE
 // precision oracle for the A1/A2/A3 consistency ladder (plan v1.1 §1).

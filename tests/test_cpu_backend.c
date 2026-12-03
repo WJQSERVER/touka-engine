@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // CPU backend tests: ABI vtable integrity, buffer lifecycle, pinned transfer
 // round trip, bounds enforcement, error reporting contract.
 #include "test_util.h"

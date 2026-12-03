@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Unit tests for the minimal JSON scanner: traversal, escapes, boundaries,
 // malformed input rejection.
 #include "test_util.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Minimal allocation-free JSON scanner. See include/touka/json_scan.h for scope.
 #include "touka/json_scan.h"
 #include <stdckdint.h>

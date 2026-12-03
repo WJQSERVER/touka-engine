@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "touka/status.h"
 
 const char *touka_status_str(touka_status_t status) {

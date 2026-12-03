@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Phase 1 skeleton: byte-level identity codec. Real BPE lands in Phase 1 W2
 // behind the same interface (see include/touka/tokenizer.h).
 #include "touka/tokenizer.h"

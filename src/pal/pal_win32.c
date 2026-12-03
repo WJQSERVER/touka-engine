@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Win32 implementation of touka_pal (charter §2.2). Compiled with clang-23
 // against the Windows SDK; correctness is enforced by the windows CI job.
 #ifndef WIN32_LEAN_AND_MEAN

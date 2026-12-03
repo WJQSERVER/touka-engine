@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // touka CLI entry point. Phase 1 ships `version` and `verify`; the remaining
 // subcommands are charter deliverables of later phases (see docs/).
 #include "touka/loader.h"

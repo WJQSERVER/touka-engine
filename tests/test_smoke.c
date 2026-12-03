@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Cross-cutting smoke: version, status strings, metrics, budget watermark,
 // PAL primitives (page size, memory probe, threads, mutexes).
 #include "test_util.h"

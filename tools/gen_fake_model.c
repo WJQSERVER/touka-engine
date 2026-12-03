@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Generates a deterministic fake LAMQ model repo for loader/backend tests.
 // Usage: touka-gen-fake-model <dir>
 #include "touka/fake_model.h"
