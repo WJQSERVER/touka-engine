@@ -40,13 +40,12 @@ jobs:
       - name: "Configure (plugin-only: nvcc owns the CUDA target; no clang needed)"
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
 
-      # Fast syntax-only pass: catches identifier/typo errors in kernels that no
-      # target currently references (the plugin build links the whole TU, so a
-      # missing constant only surfaces here sometimes late).
-      - name: Syntax check (nvcc, sm_75)
+      # Fast compile-only pass: catches identifier/typo errors in kernels no
+      # target references (nvcc has no -fsyntax-only; compile to a temp object).
+      - name: Compile check (nvcc, sm_75)
         run: |
           nvcc -std=c++20 -Iinclude --generate-code=arch=compute_75,code=[compute_75,sm_75] \
-               -allow-unsupported-compiler -fsyntax-only plugins/cuda/touka_cuda.cu
+               -allow-unsupported-compiler -c plugins/cuda/touka_cuda.cu -o /tmp/touka_cuda.o
 
       - name: Build plugin (sm_75)
         run: cmake --build build --target touka_cuda touka_imma_test --parallel
