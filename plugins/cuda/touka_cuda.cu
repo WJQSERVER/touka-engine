@@ -20,6 +20,16 @@
 #include <cstdlib>
 #include <cstring>
 
+// C++ TUs on nvcc/g++ may lack <stdckdint.h>; the plugin only needs size_t
+// overflow-checked multiplication.
+static bool touka_mul_ovf(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > static_cast<size_t>(-1) / a) {
+        return true;
+    }
+    *out = a * b;
+    return false;
+}
+
 #define TOUKA_CUDA_BUF_MAGIC 0x43554441u // 'C' 'U' 'D' 'A'
 #define TOUKA_CUDA_HDR_BYTES 64u
 #define TOUKA_CUDA_MAX_STREAMS 4u
@@ -87,6 +97,191 @@ __global__ void k_trellis_gemv_fp32(float *out, const float *w, const float *x, 
     out[i] = acc;
 }
 
+// ---- fp32 GEMM kernel (chunked prefill): out[n][m] = sum_k x[n][k] * W[m][k],
+// one thread per output element, sequential per-thread accumulation.
+__global__ void k_prefill_gemm_fp32(float *out, const float *w, const float *x, unsigned M,
+                                    unsigned N, unsigned K) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(N) * M) {
+        return;
+    }
+    const unsigned n = static_cast<unsigned>(idx / M);
+    const unsigned m = static_cast<unsigned>(idx % M);
+    const float *xr = x + static_cast<size_t>(n) * K;
+    const float *wr = w + static_cast<size_t>(m) * K;
+    float acc = 0.0f;
+    for (unsigned k = 0; k < K; ++k) {
+        acc += xr[k] * wr[k];
+    }
+    out[idx] = acc;
+}
+
+// ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
+// head; scores/softmax/accumulation mirror the CPU oracle exactly (3 dot
+// passes — dot recomputation is deliberate: no per-call scratch, oracle-first).
+__global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, const float *V,
+                                 unsigned kv_heads, unsigned D, unsigned S, unsigned window,
+                                 int global) {
+    const unsigned hq = kv_heads * 3u;
+    const unsigned h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hq) {
+        return;
+    }
+    const unsigned kvh = h / 3u;
+    const unsigned start = global != 0 ? 0u : (S > window ? S - window : 0u);
+    const float *qh = q + static_cast<size_t>(h) * D;
+    const float *kb = K + static_cast<size_t>(kvh) * S * D;
+    const float *vb = V + static_cast<size_t>(kvh) * S * D;
+    const float scale = rsqrtf(static_cast<float>(D));
+
+    float smax = -INFINITY;
+    for (unsigned t = start; t < S; ++t) {
+        const float *kt = kb + static_cast<size_t>(t) * D;
+        float acc = 0.0f;
+        for (unsigned j = 0; j < D; ++j) {
+            acc += qh[j] * kt[j];
+        }
+        acc *= scale;
+        if (acc > smax) {
+            smax = acc;
+        }
+    }
+    float sum = 0.0f;
+    for (unsigned t = start; t < S; ++t) {
+        const float *kt = kb + static_cast<size_t>(t) * D;
+        float acc = 0.0f;
+        for (unsigned j = 0; j < D; ++j) {
+            acc += qh[j] * kt[j];
+        }
+        sum += expf(acc * scale - smax);
+    }
+    const float inv = 1.0f / sum;
+    float *oh = out + static_cast<size_t>(h) * D;
+    for (unsigned j = 0; j < D; ++j) {
+        float acc = 0.0f;
+        for (unsigned t = start; t < S; ++t) {
+            const float *kt = kb + static_cast<size_t>(t) * D;
+            float s = 0.0f;
+            for (unsigned d = 0; d < D; ++d) {
+                s += qh[d] * kt[d];
+            }
+            const float p = expf(s * scale - smax) * inv;
+            acc += p * vb[static_cast<size_t>(t) * D + j];
+        }
+        oh[j] = acc;
+    }
+}
+
+// ---- fp32 fused-MoE kernels: router softmax (single thread) + one block per
+// active expert with a single worker thread performing the oracle-serial
+// FFN (act[] lives in dynamic shared memory). Weighted accumulation into a
+// device scratch, copied back over the hidden buffer (no read/write hazard).
+__global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigned *ids,
+                                  unsigned top_k) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    float lmax = -INFINITY;
+    for (unsigned k = 0; k < top_k; ++k) {
+        const float l = logits[ids[k]];
+        wts[k] = l;
+        if (l > lmax) {
+            lmax = l;
+        }
+    }
+    float sum = 0.0f;
+    for (unsigned k = 0; k < top_k; ++k) {
+        wts[k] = expf(wts[k] - lmax);
+        sum += wts[k];
+    }
+    const float inv = 1.0f / sum;
+    for (unsigned k = 0; k < top_k; ++k) {
+        wts[k] *= inv;
+    }
+}
+
+__global__ void k_moe_expert_fp32(float *out, const float *hidden, const float *e,
+                                  const float *wts, const unsigned *ids, unsigned H, unsigned I) {
+    extern __shared__ float act[];
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const unsigned k = blockIdx.x;
+    const float *wg = e;
+    const float *wu = e + static_cast<size_t>(H) * I;
+    const float *wd = e + 2u * static_cast<size_t>(H) * I;
+    const float w = wts[k];
+    const unsigned active = ids[k];
+    (void)active; // expert payload is already selected by the host (e == experts[ids[k]])
+    for (unsigned i = 0; i < I; ++i) {
+        float g = 0.0f;
+        float u = 0.0f;
+        const float *grow = wg + static_cast<size_t>(i) * H;
+        const float *urow = wu + static_cast<size_t>(i) * H;
+        for (unsigned t = 0; t < H; ++t) {
+            g += grow[t] * hidden[t];
+            u += urow[t] * hidden[t];
+        }
+        act[i] = (g / (1.0f + expf(-g))) * u; // silu(g) * u
+    }
+    for (unsigned j = 0; j < H; ++j) {
+        float acc = 0.0f;
+        const float *drow = wd + static_cast<size_t>(j) * I;
+        for (unsigned i = 0; i < I; ++i) {
+            acc += drow[i] * act[i];
+        }
+        out[j] += w * acc;
+    }
+}
+
+// Persistent device scratch for the MoE oracle path (grown as needed).
+float *g_moe_scratch = nullptr;
+size_t g_moe_scratch_cap = 0; // floats
+unsigned *g_ids_dev = nullptr;
+size_t g_ids_cap = 0;
+float *g_wts_dev = nullptr;
+size_t g_wts_cap = 0;
+
+touka_status_t moe_ensure_scratch(size_t H, size_t top_k) {
+    if (g_moe_scratch_cap < H) {
+        if (g_moe_scratch != nullptr) {
+            (void)cudaFree(g_moe_scratch);
+            g_moe_scratch = nullptr;
+            g_moe_scratch_cap = 0;
+        }
+        const cudaError_t e = cudaMalloc(&g_moe_scratch, H * sizeof(float));
+        if (e != cudaSuccess) {
+            return cuda_err("moe scratch cudaMalloc", e);
+        }
+        g_moe_scratch_cap = H;
+    }
+    if (g_ids_cap < top_k) {
+        if (g_ids_dev != nullptr) {
+            (void)cudaFree(g_ids_dev);
+            g_ids_dev = nullptr;
+            g_ids_cap = 0;
+        }
+        const cudaError_t e = cudaMalloc(&g_ids_dev, top_k * sizeof(unsigned));
+        if (e != cudaSuccess) {
+            return cuda_err("moe ids cudaMalloc", e);
+        }
+        g_ids_cap = top_k;
+    }
+    if (g_wts_cap < top_k) {
+        if (g_wts_dev != nullptr) {
+            (void)cudaFree(g_wts_dev);
+            g_wts_dev = nullptr;
+            g_wts_cap = 0;
+        }
+        const cudaError_t e = cudaMalloc(&g_wts_dev, top_k * sizeof(float));
+        if (e != cudaSuccess) {
+            return cuda_err("moe wts cudaMalloc", e);
+        }
+        g_wts_cap = top_k;
+    }
+    return TOUKA_OK;
+}
+
 // ---- vtable ---------------------------------------------------------------------------------
 
 touka_status_t cuda_init(int device_idx, uint64_t vram_budget_bytes) {
@@ -135,6 +330,15 @@ void cuda_shutdown(void) {
             s = nullptr;
         }
     }
+    (void)cudaFree(g_moe_scratch);
+    g_moe_scratch = nullptr;
+    g_moe_scratch_cap = 0;
+    (void)cudaFree(g_ids_dev);
+    g_ids_dev = nullptr;
+    g_ids_cap = 0;
+    (void)cudaFree(g_wts_dev);
+    g_wts_dev = nullptr;
+    g_wts_cap = 0;
     g_inited = false;
 }
 
@@ -328,19 +532,178 @@ touka_status_t cuda_unsupported_op(const char *name) {
     return TOUKA_ERR_UNSUPPORTED;
 }
 
-touka_status_t cuda_trellis_moe_fused(touka_buf_t, touka_buf_t, const touka_buf_t *, const uint32_t *,
-                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
-    return cuda_unsupported_op("trellis_moe_fused");
+touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
+                                      const touka_buf_t *expert_ptrs, const uint32_t *active_ids,
+                                      uint32_t top_k, uint32_t hidden_size,
+                                      uint32_t intermediate_size, uint32_t layer_idx,
+                                      uint32_t stream_id) {
+    (void)layer_idx;
+    if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
+        set_err("moe: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (top_k == 0 || hidden_size == 0 || intermediate_size == 0) {
+        set_err("moe: degenerate geometry (top_k=%u H=%u I=%u)", top_k, hidden_size,
+                intermediate_size);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (active_ids == nullptr || expert_ptrs == nullptr) {
+        set_err("moe: null routing inputs");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    const size_t H = hidden_size;
+    const size_t I = intermediate_size;
+    size_t h_bytes = 0;
+    size_t e_bytes = 0;
+    if (touka_mul_ovf(H, sizeof(float), &h_bytes) || touka_mul_ovf(H, I, &e_bytes) ||
+        touka_mul_ovf(e_bytes, 3u * sizeof(float), &e_bytes)) {
+        set_err("moe: geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(hidden, 0, h_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    for (uint32_t k = 0; k < top_k; k++) {
+        st = buf_check(router_logits, static_cast<size_t>(active_ids[k]) * sizeof(float),
+                       sizeof(float));
+        if (st != TOUKA_OK) {
+            return st; // router index out of range
+        }
+        st = buf_check(expert_ptrs[k], 0, e_bytes);
+        if (st != TOUKA_OK) {
+            return st;
+        }
+    }
+    st = moe_ensure_scratch(H, top_k);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    cudaError_t e = cudaMemcpyAsync(g_ids_dev, active_ids, top_k * sizeof(unsigned),
+                                    cudaMemcpyHostToDevice, g_streams[stream_id]);
+    if (e != cudaSuccess) {
+        return cuda_err("moe ids H2D", e);
+    }
+    k_moe_router_fp32<<<1, 1, 0, g_streams[stream_id]>>>(
+        g_wts_dev, reinterpret_cast<const float *>(cpu_buf_payload(router_logits)), g_ids_dev,
+        top_k);
+    e = cudaMemsetAsync(g_moe_scratch, 0, H * sizeof(float), g_streams[stream_id]);
+    if (e != cudaSuccess) {
+        return cuda_err("moe scratch memset", e);
+    }
+    for (uint32_t k = 0; k < top_k; k++) {
+        k_moe_expert_fp32<<<1, 1, I * sizeof(float), g_streams[stream_id]>>>(
+            g_moe_scratch, reinterpret_cast<const float *>(cpu_buf_payload(hidden)),
+            reinterpret_cast<const float *>(cpu_buf_payload(expert_ptrs[k])), g_wts_dev, g_ids_dev,
+            hidden_size, intermediate_size);
+    }
+    e = cudaMemcpyAsync(cpu_buf_payload(hidden), g_moe_scratch, H * sizeof(float),
+                        cudaMemcpyDeviceToDevice, g_streams[stream_id]);
+    if (e != cudaSuccess) {
+        return cuda_err("moe hidden D2D", e);
+    }
+    e = cudaGetLastError();
+    return e == cudaSuccess ? TOUKA_OK : cuda_err("moe launch", e);
 }
 
-touka_status_t cuda_prefill_gemm_idot(touka_buf_t, touka_buf_t, touka_buf_t, uint32_t, uint32_t,
-                                      uint32_t, uint32_t) {
-    return cuda_unsupported_op("prefill_gemm_idot");
+touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
+                                      uint32_t M, uint32_t N, uint32_t K, uint32_t stream_id) {
+    if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
+        set_err("gemm: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (M == 0 || N == 0 || K == 0) {
+        set_err("gemm: degenerate dims (M=%u N=%u K=%u)", M, N, K);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    size_t w_bytes = 0;
+    size_t x_bytes = 0;
+    size_t o_bytes = 0;
+    if (touka_mul_ovf(static_cast<size_t>(M), K, &w_bytes) ||
+        touka_mul_ovf(w_bytes, sizeof(float), &w_bytes) ||
+        touka_mul_ovf(static_cast<size_t>(N), K, &x_bytes) ||
+        touka_mul_ovf(x_bytes, sizeof(float), &x_bytes) ||
+        touka_mul_ovf(static_cast<size_t>(N), M, &o_bytes) ||
+        touka_mul_ovf(o_bytes, sizeof(float), &o_bytes)) {
+        set_err("gemm: geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(out, 0, o_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(w_packed, 0, w_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(x_q8, 0, x_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    const size_t total = static_cast<size_t>(N) * M;
+    const unsigned threads = 256u;
+    const unsigned blocks = static_cast<unsigned>((total + threads - 1) / threads);
+    k_prefill_gemm_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
+        reinterpret_cast<float *>(cpu_buf_payload(out)),
+        reinterpret_cast<const float *>(cpu_buf_payload(w_packed)),
+        reinterpret_cast<const float *>(cpu_buf_payload(x_q8)), M, N, K);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? TOUKA_OK : cuda_err("k_prefill_gemm_fp32 launch", e);
 }
 
-touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t, touka_buf_t, touka_buf_t, touka_buf_t, uint32_t,
-                                   uint32_t, uint32_t, uint32_t, bool, uint32_t) {
-    return cuda_unsupported_op("attn_k8v4_gqa3");
+touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,
+                                   touka_buf_t v_cache, uint32_t num_kv_heads, uint32_t head_dim,
+                                   uint32_t seq_len, uint32_t window_size, bool is_global,
+                                   uint32_t stream_id) {
+    if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
+        set_err("attn: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (num_kv_heads == 0 || head_dim == 0 || seq_len == 0) {
+        set_err("attn: degenerate geometry (kv=%u D=%u S=%u)", num_kv_heads, head_dim, seq_len);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (!is_global && window_size == 0) {
+        set_err("attn: sliding layer requires window_size > 0");
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    size_t q_bytes = 0;
+    size_t kv_bytes = 0;
+    const size_t hq = static_cast<size_t>(num_kv_heads) * 3u;
+    if (touka_mul_ovf(hq, head_dim, &q_bytes) ||
+        touka_mul_ovf(q_bytes, sizeof(float), &q_bytes) ||
+        touka_mul_ovf(static_cast<size_t>(num_kv_heads) * seq_len, head_dim, &kv_bytes) ||
+        touka_mul_ovf(kv_bytes, sizeof(float), &kv_bytes)) {
+        set_err("attn: geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(out, 0, q_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(q, 0, q_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(k_cache, 0, kv_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(v_cache, 0, kv_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    const unsigned hq_u = static_cast<unsigned>(hq);
+    const unsigned threads = hq_u < 256u ? (hq_u != 0u ? hq_u : 1u) : 256u;
+    const unsigned blocks = (hq_u + threads - 1u) / threads;
+    k_attn_gqa3_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
+        reinterpret_cast<float *>(cpu_buf_payload(out)),
+        reinterpret_cast<const float *>(cpu_buf_payload(q)),
+        reinterpret_cast<const float *>(cpu_buf_payload(k_cache)),
+        reinterpret_cast<const float *>(cpu_buf_payload(v_cache)), num_kv_heads, head_dim, seq_len,
+        window_size, is_global ? 1 : 0);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? TOUKA_OK : cuda_err("k_attn_gqa3_fp32 launch", e);
 }
 
 touka_status_t cuda_l18_hybrid_memory(touka_buf_t, touka_buf_t, touka_buf_t, uint32_t, uint32_t) {

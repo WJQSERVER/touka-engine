@@ -97,17 +97,18 @@ def main() -> int:
     sh(f"build/src/touka backends {plugin}")
 
     # 6) A3 ladder: CUDA gemv vs CPU REFERENCE oracle + baseline benchmark
-    proc = sh(f"build/src/touka ladder {plugin} 1024 4096 200", check=False)
-    match = re.search(r"LADDER_RESULT (.*)", proc.stdout)
-    if match is None:
-        print("no LADDER_RESULT line found", file=sys.stderr)
+    # 6) A3 ladder: every CUDA fp32 kernel vs the CPU REFERENCE oracle
+    proc = sh(f"build/src/touka ladder {plugin} all", check=False)
+    results = [json.loads(m.group(1))
+               for m in re.finditer(r"LADDER_RESULT (.*)", proc.stdout or "")]
+    if not results:
+        print("no LADDER_RESULT lines found", file=sys.stderr)
         return 1
-    result = json.loads(match.group(1))
-    print(json.dumps(result, indent=2))
-    if not result.get("pass"):
+    print(json.dumps(results, indent=2))
+    if any(not r.get("pass") for r in results):
         print("A3 ladder FAILED", file=sys.stderr)
         return 1
-    print("\nT4 validation: ALL GREEN")
+    print(f"\nT4 validation: ALL GREEN ({len(results)} ops)")
     return 0
 
 
