@@ -97,23 +97,82 @@ __global__ void k_trellis_gemv_fp32(float *out, const float *w, const float *x, 
     out[i] = acc;
 }
 
-// ---- fp32 GEMM kernel (chunked prefill): out[n][m] = sum_k x[n][k] * W[m][k],
-// one thread per output element, sequential per-thread accumulation.
-__global__ void k_prefill_gemm_fp32(float *out, const float *w, const float *x, unsigned M,
+// ---- fp16 HMMA GEMM (sm_75+): out[n*M+m] = sum_k x[n][k] * W[m][k] -----------------
+// Weights/activations are fp32 in memory (oracle contract); conversion to
+// fp16 happens in shared memory, accumulation in fp32 via m16n16k16 WMMA.
+// Layouts: A = W (M×K row-major), B = x viewed as B^T with K×N col_major
+// (= N×K row-major). Tiles: 64×64×32, 8 warps (4×2), warp tile 16×32 (1×2 wmma).
+#include <cuda_fp16.h>
+#include <mma.h>
+using namespace nvcuda;
+
+constexpr int GEMM_BM = 64;
+constexpr int GEMM_BN = 64;
+constexpr int GEMM_BK = 32;
+
+__global__ void k_prefill_gemm_fp16(float *out, const float *w, const float *x, unsigned M,
                                     unsigned N, unsigned K) {
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= static_cast<size_t>(N) * M) {
-        return;
+    __shared__ __half sA[GEMM_BK][GEMM_BM + 8];
+    __shared__ __half sB[GEMM_BK][GEMM_BN + 8];
+    __shared__ float sC[GEMM_BM][GEMM_BN + 8];
+
+    const unsigned block_m = blockIdx.x * GEMM_BM;
+    const unsigned block_n = blockIdx.y * GEMM_BN;
+    const int warp_id = threadIdx.x / 32;
+    const int warp_m = warp_id % 4; // 0..3 → 16 rows each
+    const int warp_n = warp_id / 4; // 0..1 → 32 columns each
+    const int wm = warp_m * 16;
+    const int wn = warp_n * 32;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+
+    for (unsigned k0 = 0; k0 < K; k0 += GEMM_BK) {
+        // stage W tile (BM×BK) and x tile (BN×BK), converting fp32→fp16
+        for (unsigned idx = threadIdx.x; idx < GEMM_BM * GEMM_BK; idx += blockDim.x) {
+            const unsigned r = idx / GEMM_BK;
+            const unsigned c = idx % GEMM_BK;
+            const unsigned gm = block_m + r;
+            const unsigned gk = k0 + c;
+            sA[c][r] = (gm < M && gk < K) ? __float2half(w[(size_t)gm * K + gk]) : __half(0.f);
+        }
+        for (unsigned idx = threadIdx.x; idx < GEMM_BN * GEMM_BK; idx += blockDim.x) {
+            const unsigned r = idx / GEMM_BK;
+            const unsigned c = idx % GEMM_BK;
+            const unsigned gn = block_n + r;
+            const unsigned gk = k0 + c;
+            sB[c][r] = (gn < N && gk < K) ? __float2half(x[(size_t)gn * K + gk]) : __half(0.f);
+        }
+        __syncthreads();
+
+        for (unsigned k16 = 0; k16 < GEMM_BK; k16 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> fa;
+            wmma::load_matrix_sync(fa, &sA[k16][wm], GEMM_BM + 8);
+#pragma unroll
+            for (int jj = 0; jj < 2; jj++) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], GEMM_BN + 8);
+                wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
+            }
+        }
+        __syncthreads();
     }
-    const unsigned n = static_cast<unsigned>(idx / M);
-    const unsigned m = static_cast<unsigned>(idx % M);
-    const float *xr = x + static_cast<size_t>(n) * K;
-    const float *wr = w + static_cast<size_t>(m) * K;
-    float acc = 0.0f;
-    for (unsigned k = 0; k < K; ++k) {
-        acc += xr[k] * wr[k];
+
+    // stage accumulators to shared, then write back with bounds check
+    for (int jj = 0; jj < 2; jj++) {
+        wmma::store_matrix_sync(&sC[wm][wn + jj * 16], acc[jj], GEMM_BN + 8, wmma::mem_row_major);
     }
-    out[idx] = acc;
+    __syncthreads();
+    for (unsigned idx = threadIdx.x; idx < GEMM_BM * GEMM_BN; idx += blockDim.x) {
+        const unsigned r = idx / GEMM_BN;
+        const unsigned c = idx % GEMM_BN;
+        const unsigned gm = block_m + r;
+        const unsigned gn = block_n + c;
+        if (gm < M && gn < N) {
+            out[(size_t)gn * M + gm] = sC[r][c];
+        }
+    }
 }
 
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
@@ -637,15 +696,13 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
     if (st != TOUKA_OK) {
         return st;
     }
-    const size_t total = static_cast<size_t>(N) * M;
-    const unsigned threads = 256u;
-    const unsigned blocks = static_cast<unsigned>((total + threads - 1) / threads);
-    k_prefill_gemm_fp32<<<blocks, threads, 0, g_streams[stream_id]>>>(
+    const dim3 grid((M + GEMM_BM - 1u) / GEMM_BM, (N + GEMM_BN - 1u) / GEMM_BN);
+    k_prefill_gemm_fp16<<<grid, 256u, 0, g_streams[stream_id]>>>(
         reinterpret_cast<float *>(buf_payload(out)),
         reinterpret_cast<const float *>(buf_payload(w_packed)),
         reinterpret_cast<const float *>(buf_payload(x_q8)), M, N, K);
     const cudaError_t e = cudaGetLastError();
-    return e == cudaSuccess ? TOUKA_OK : cuda_err("k_prefill_gemm_fp32 launch", e);
+    return e == cudaSuccess ? TOUKA_OK : cuda_err("k_prefill_gemm_fp16 launch", e);
 }
 
 touka_status_t cuda_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,

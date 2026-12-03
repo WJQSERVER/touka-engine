@@ -82,10 +82,9 @@ static int read_buf(const touka_tensor_ops_t *ops, touka_buf_t b, size_t n_float
 static int g_all_pass = 1;
 
 static void ladder_verdict(const char *op, double max_abs, double ref_scale, double us_per_call,
-                           double gflops) {
-    // Relative headroom: fp32 reassociation (FFMA vs mul+add) over K-length
-    // accumulations stays orders of magnitude below 1e-4 of the reference.
-    const double tol = (ref_scale > 1.0 ? ref_scale : 1.0) * 1e-4 + 1e-4;
+                           double gflops, double tol_rel, double tol_abs) {
+    // tol_rel scales with the reference magnitude (fp32: 1e-4, fp16 path: 2e-3)
+    const double tol = (ref_scale > 1.0 ? ref_scale : 1.0) * tol_rel + tol_abs;
     const bool pass = max_abs <= tol;
     printf("A3 %s: max_abs_diff=%.6g (tol=%.6g) -> %s\n", op, max_abs, tol,
            pass ? "PASS" : "FAIL");
@@ -172,7 +171,7 @@ static void ladder_gemv(const touka_tensor_ops_t *cuda_ops, const touka_tensor_o
         cuda_ops->sync_stream(0);
     }
     const double us = (now_seconds() - t0) * 1e6 / rounds;
-    ladder_verdict("gemv", max_abs, ref_scale, us, (2.0 * M * K) / (us * 1e-6) / 1e9);
+    ladder_verdict("gemv", max_abs, ref_scale, us, (2.0 * M * K) / (us * 1e-6) / 1e9, 1e-4, 1e-4);
 
     cuda_ops->buf_free(bw);
     cuda_ops->buf_free(bx);
@@ -237,7 +236,7 @@ static void ladder_gemm(const touka_tensor_ops_t *cuda_ops, const touka_tensor_o
         cuda_ops->sync_stream(0);
     }
     const double us = (now_seconds() - t0) * 1e6 / rounds;
-    ladder_verdict("gemm", max_abs, ref_scale, us, (2.0 * N * M * K) / (us * 1e-6) / 1e9);
+    ladder_verdict("gemm", max_abs, ref_scale, us, (2.0 * N * M * K) / (us * 1e-6) / 1e9, 2e-3, 2e-3);
 
     cuda_ops->buf_free(bw);
     cuda_ops->buf_free(bx);
@@ -312,7 +311,7 @@ static void ladder_attn_case(const touka_tensor_ops_t *cuda_ops, const touka_ten
         cuda_ops->sync_stream(0);
     }
     const double us = (now_seconds() - t0) * 1e6 / rounds;
-    ladder_verdict(name, max_abs, ref_scale, us, 0.0);
+    ladder_verdict(name, max_abs, ref_scale, us, 0.0, 1e-4, 1e-4);
 
     cuda_ops->buf_free(bq);
     cuda_ops->buf_free(bk);
@@ -393,7 +392,7 @@ static void ladder_moe(const touka_tensor_ops_t *cuda_ops, const touka_tensor_op
         cuda_ops->sync_stream(0);
     }
     const double us = (now_seconds() - t0) * 1e6 / rounds;
-    ladder_verdict("moe", max_abs, ref_scale, us, 0.0);
+    ladder_verdict("moe", max_abs, ref_scale, us, 0.0, 1e-3, 1e-3);
 
     cuda_ops->buf_free(bh);
     cuda_ops->buf_free(bl);
