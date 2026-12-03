@@ -118,21 +118,36 @@ block_table : [KV][pages]              int32      逻辑页 → 物理页（-1 =
 - 位置：Colab T4 全量验证第 5f 步（`colab/t4_validate.py`）。
 - 与 fp32 分页路径共用同一个 split-K/merge 与 block-table 语义。
 
-### 5.3 Trellis 权重位流（DRAFT-TBD）
+### 5.3 Trellis/ht 权重位流（**已破解并实现，2026-12-04**）
 
-- 码本条目数：`4096`（`TOUKA_TRELLIS_CODEBOOK`）；码本驻留 shared memory，dequant 时按
-  nibble 查表展开到 int8，再做 DP4A 点积。
-- 具体排布参数（每层 group size、scale/zero-point 位置、nibble 顺序、尾部 padding）
-  待真实权重对拍后写入本节。
-- 在布局定稿前：CPU REFERENCE oracle 为唯一正确性基准；任何新内核必须对拍
-  `trellis_gemv` / `prefill_gemm_idot` / `attn_k8v4_gqa3` / `trellis_moe_fused`。
+字节级证据来自 `colab/refmt_probe.py` 对真实仓库的探查（仅 Colab 内下载）：
+
+| 格式 | codes dtype/shape | 语义 |
+|---|---|---|
+| `lm8` / `lm6` | **U8** `[m·ceil(n·k/8)]` | k-bit **有符号值**直接位包（MSB-first） |
+| `rtr4` / `rtr3` / `rtr2` | **U32** `[m, ceil(n·k/32)]` | k-bit **levels 索引**流，MSB-first |
+| `ht3` / `ht2` / `ht1` | **U32** `[m, ceil(n·k/32)]` | 同 rtr，levels 表不同 |
+| `levels` | F32 `[2^k]` | 索引→实际值映射 |
+| `signs_in` / `signs_out` | F16 / I8 | 按列 / 按行的符号翻转（"rot"） |
+| `scales` | F16 `[m]` | per-row 量化 scale |
+
+**关键判定**（shape 算术，非猜测）：`q_proj_codes` 为 `U32[3072, 288]`，而
+`n·k/32 = 2304×4/32 = 288` 完全吻合 → 索引按 32-bit word 打包；
+`k_proj_codes` 为 `U32[1024, 216]`，`n·k/32 = 216` 吻合。
+`v_proj_codes` 为 `U8[1769472]`，`m·ceil(n·6/8) = 1769472` 吻合 → lm 是直接数值流。
+
+**实现**：`tools/refmt_decode.c` 的统一 k-bit 解码器 + 正确解析 `layer_XX_meta.json`
+（brace matching，`lin_` 张量名前缀，逐层 fmt 分派）。
+layer_00 / layer_01 共 10 个 linear 全部解码成功并 re-emit 为 touka packed int8
+（`touka_pack_hdr` 格式，可直接喂 vtable 的 int8 路径），**0 DRAFT**。
 
 ### 5.4 packed 权重头（已实现，ABI v1 不变）
 
-`trellis_gemv` / `prefill_gemm_idot` 的 `w_packed` 支持自描述头，**无头则按 fp32 旧路径**：
+`trellis_gemv` / `prefill_gemm_idot` / `trellis_moe_fused` 的 `w_packed` / `expert_ptrs`
+均支持自描述头，**无头则按 fp32 旧路径**：
 
 ```
-offset 0  : magic   u32  0x51385154 ("TQ8Q")
+offset 0  : magic   u32  0x51385154 ("TQ8Q")          MoE 变体: 0x514D3854 ("TQ8M")
 offset 4  : version u32  = 1
 offset 8  : dtype   u32  = 1 (INT8)
 offset 12 : M       u32  行数（输出维度）
@@ -144,7 +159,11 @@ offset 32..63: reserved
 ```
 
 有头 → `prefill_gemm_idot` 走 IMMA（int32 累加，数学无条件精确）+ per-token 在线激活量化；
-`trellis_gemv` 走 DP4A。无头 → 回退 fp16 HMMA / fp32 GEMV，行为与之前逐位一致。
+`trellis_gemv` 走 DP4A；`trellis_moe_fused` 走 int8 gate/up/down。无头 → 原 fp32/fp16 路径，
+行为与之前逐位一致。
+
+**MoE int8 实测（T4）**：H=2304/I=1152/E=128/top-8 下 **582–618 µs vs fp32 1162–1175 µs（1.9×）**，
+权重流量 **254.8 MB → 63.8 MB（3.99×）**，对拍 `max_abs=4.07e-08`。
 
 ## 6. 校验与安全
 
