@@ -37,7 +37,7 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - name: Configure (plugin-only: nvcc owns the CUDA target; no clang needed)
+      - name: "Configure (plugin-only: nvcc owns the CUDA target; no clang needed)"
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
 
       - name: Build plugin (sm_75)
