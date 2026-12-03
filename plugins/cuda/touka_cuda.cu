@@ -358,6 +358,56 @@ __global__ void k_gemv_int8_dp4a(const int8_t *__restrict__ w, const int8_t *__r
     }
 }
 
+// ---- fused QKV projection (decode): one launch for Q/K/V GEMVs -----------------
+// Each output element is one fp32 dot over H (ascending index, oracle order).
+// Q = [3*kv_heads*D], K = V = [kv_heads*D]; weights are I×H row-major.
+__global__ void k_qkv_gemv(const float *w, const float *hidden, float *out,
+                           unsigned rows, unsigned H) {
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows) {
+        return;
+    }
+    float acc = 0.0f;
+    const float *row = w + static_cast<size_t>(idx) * H;
+    for (unsigned j = 0; j < H; ++j) {
+        acc += row[j] * hidden[j];
+    }
+    out[idx] = acc;
+}
+
+// Fused variant: one grid covers all three weight matrices; the output index
+// selects the matrix instead of three separate launches.
+__global__ void k_qkv_fused(const float *wq, const float *wk, const float *wv,
+                            const float *hidden, float *q, float *k, float *v,
+                            unsigned H, unsigned D, unsigned kv_heads) {
+    const unsigned qn = kv_heads * 3u * D;
+    const unsigned kn = kv_heads * D;
+    const unsigned total = qn + 2u * kn;
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const float *row = nullptr;
+    float *out = nullptr;
+    if (idx < qn) {
+        row = wq + static_cast<size_t>(idx) * H;
+        out = q + idx;
+    } else if (idx < qn + kn) {
+        const unsigned r = idx - qn;
+        row = wk + static_cast<size_t>(r) * H;
+        out = k + r;
+    } else {
+        const unsigned r = idx - qn - kn;
+        row = wv + static_cast<size_t>(r) * H;
+        out = v + r;
+    }
+    float acc = 0.0f;
+    for (unsigned j = 0; j < H; ++j) {
+        acc += row[j] * hidden[j];
+    }
+    *out = acc;
+}
+
 // ---- fp32 attention kernel (GQA-3, single decode step): one thread per query
 // head. Online softmax: one pass computes running max + sum (rescaled), the
 // second pass accumulates V. The old 3-pass form recomputed every dot 3×;
@@ -1148,6 +1198,30 @@ cleanup_fail:
     return (int)e;
 }
 
+
+// Standalone fused QKV projection (device pointers — validation/bench path).
+// Layouts: hidden[H], weights (3*kv_heads*D rows for Q, kv_heads*D for K/V) × H,
+// outputs q[3*kv_heads*D], k/v[kv_heads*D], all fp32 row-major.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_qkv_fused_dev(
+    const float *dWq, const float *dWk, const float *dWv, const float *dHidden, float *dQ,
+    float *dK, float *dV, uint32_t H, uint32_t D, uint32_t kv_heads, int fused) {
+    if (dWq == nullptr || dWk == nullptr || dWv == nullptr || dHidden == nullptr ||
+        dQ == nullptr || dK == nullptr || dV == nullptr || H == 0 || D == 0 || kv_heads == 0) {
+        return -1;
+    }
+    const uint32_t qn = kv_heads * 3u * D;
+    const uint32_t kn = kv_heads * D;
+    if (fused != 0) {
+        const uint32_t total = qn + 2u * kn;
+        k_qkv_fused<<<(total + 255u) / 256u, 256, 0, g_streams[0]>>>(
+            dWq, dWk, dWv, dHidden, dQ, dK, dV, H, D, kv_heads);
+    } else {
+        k_qkv_gemv<<<(qn + 255u) / 256u, 256, 0, g_streams[0]>>>(dWq, dHidden, dQ, qn, H);
+        k_qkv_gemv<<<(kn + 255u) / 256u, 256, 0, g_streams[0]>>>(dWk, dHidden, dK, kn, H);
+        k_qkv_gemv<<<(kn + 255u) / 256u, 256, 0, g_streams[0]>>>(dWv, dHidden, dV, kn, H);
+    }
+    return (int)cudaGetLastError();
+}
 
 extern "C" TOUKA_PLUGIN_EXPORT const touka_tensor_ops_t *touka_tensor_plugin(void) {
     return &g_cuda_ops;
