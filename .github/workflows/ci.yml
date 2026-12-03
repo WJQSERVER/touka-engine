@@ -14,7 +14,7 @@ jobs:
     name: linux / clang-23
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7 # v6.0.3+ required: auto-detects SHA-256 object format
 
       - name: Install Clang 23 (apt.llvm.org) + Ninja
         run: |
@@ -35,7 +35,7 @@ jobs:
     name: windows / clang-23
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7 # v6.0.3+ required: auto-detects SHA-256 object format
 
       - name: Cache LLVM 23
         id: cache-llvm
