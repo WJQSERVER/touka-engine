@@ -228,15 +228,56 @@ static const char *cpu_last_error(void) {
         return TOUKA_ERR_UNSUPPORTED;                                                              \
     } while (0)
 
+// Returns the payload pointer of a CPU buffer (payload starts at raw + HDR).
+static unsigned char *cpu_buf_payload(touka_buf_t buf) {
+    struct touka_buf_s *b = (struct touka_buf_s *)buf;
+    return (unsigned char *)b->raw + TOUKA_CPU_HDR_BYTES;
+}
+
+// REFERENCE GEMV oracle: out[i] = sum_j W[i][j] * x[j], sequential fp32
+// accumulation in index order (fixed summation semantics for the A1 ladder).
+// Buffer contract: include/touka/backends/cpu.h (out[M] fp32, W = M×K fp32
+// row-major, x[K] fp32).
 static touka_status_t cpu_trellis_gemv(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x,
                                        uint32_t M, uint32_t K, uint32_t stream_id) {
-    (void)out;
-    (void)w_packed;
-    (void)x;
-    (void)M;
-    (void)K;
-    (void)stream_id;
-    TOUKA_CPU_NOT_IMPL("trellis_gemv");
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (M == 0 || K == 0) {
+        set_err("trellis_gemv: degenerate dims (M=%u K=%u)", M, K);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    size_t w_bytes = 0;
+    if (ckd_mul(&w_bytes, (size_t)M, (size_t)K) || ckd_mul(&w_bytes, w_bytes, sizeof(float))) {
+        set_err("trellis_gemv: M*K overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(out, 0, (size_t)M * sizeof(float));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(w_packed, 0, w_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(x, 0, (size_t)K * sizeof(float));
+    if (st != TOUKA_OK) {
+        return st;
+    }
+
+    const float *w = (const float *)cpu_buf_payload(w_packed);
+    const float *xv = (const float *)cpu_buf_payload(x);
+    float *o = (float *)cpu_buf_payload(out);
+    for (uint32_t i = 0; i < M; i++) {
+        float acc = 0.0f;
+        const float *row = w + (size_t)i * K;
+        for (uint32_t j = 0; j < K; j++) {
+            acc += row[j] * xv[j];
+        }
+        o[i] = acc;
+    }
+    return TOUKA_OK;
 }
 
 static touka_status_t cpu_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
@@ -253,17 +294,64 @@ static touka_status_t cpu_trellis_moe_fused(touka_buf_t hidden, touka_buf_t rout
     TOUKA_CPU_NOT_IMPL("trellis_moe_fused");
 }
 
+// REFERENCE GEMM oracle: out[n][m] = sum_k x[n][k] * W[m][k], sequential fp32
+// accumulation in index order. Buffer contract: include/touka/backends/cpu.h
+// (out = N×M fp32, W = M×K fp32 row-major, x_q8 = N×K fp32 in REFERENCE mode).
 static touka_status_t cpu_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
                                             uint32_t M, uint32_t N, uint32_t K,
                                             uint32_t stream_id) {
-    (void)out;
-    (void)w_packed;
-    (void)x_q8;
-    (void)M;
-    (void)N;
-    (void)K;
-    (void)stream_id;
-    TOUKA_CPU_NOT_IMPL("prefill_gemm_idot");
+    if (stream_id != 0) {
+        set_err("cpu backend has a single stream (got stream %u)", stream_id);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (M == 0 || N == 0 || K == 0) {
+        set_err("prefill_gemm_idot: degenerate dims (M=%u N=%u K=%u)", M, N, K);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    size_t w_bytes = 0;
+    if (ckd_mul(&w_bytes, (size_t)M, (size_t)K) || ckd_mul(&w_bytes, w_bytes, sizeof(float))) {
+        set_err("prefill_gemm_idot: M*K overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    size_t x_bytes = 0;
+    if (ckd_mul(&x_bytes, (size_t)N, (size_t)K) || ckd_mul(&x_bytes, x_bytes, sizeof(float))) {
+        set_err("prefill_gemm_idot: N*K overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    size_t o_bytes = 0;
+    if (ckd_mul(&o_bytes, (size_t)N, (size_t)M) || ckd_mul(&o_bytes, o_bytes, sizeof(float))) {
+        set_err("prefill_gemm_idot: N*M overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(out, 0, o_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(w_packed, 0, w_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(x_q8, 0, x_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+
+    const float *w = (const float *)cpu_buf_payload(w_packed);
+    const float *xv = (const float *)cpu_buf_payload(x_q8);
+    float *o = (float *)cpu_buf_payload(out);
+    for (uint32_t n = 0; n < N; n++) {
+        const float *xrow = xv + (size_t)n * K;
+        float *orow = o + (size_t)n * M;
+        for (uint32_t m = 0; m < M; m++) {
+            float acc = 0.0f;
+            const float *wrow = w + (size_t)m * K;
+            for (uint32_t k = 0; k < K; k++) {
+                acc += xrow[k] * wrow[k];
+            }
+            orow[m] = acc;
+        }
+    }
+    return TOUKA_OK;
 }
 
 static touka_status_t cpu_attn_k8v4_gqa3(touka_buf_t out, touka_buf_t q, touka_buf_t k_cache,

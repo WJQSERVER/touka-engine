@@ -17,6 +17,18 @@ typedef enum touka_cpu_mode {
     TOUKA_CPU_MODE_NATIVE = 1,    // AVX2/F16C fast path
 } touka_cpu_mode_t;
 
+// Buffer-content contract for CPU-backend operators (the runtime must lay out
+// host-visible buffers accordingly; GPU backends define their own device-side
+// layouts coordinated through the same vtable):
+//
+//   trellis_gemv      out[M] fp32 | w_packed = M×K fp32 row-major | x[K] fp32
+//   prefill_gemm_idot out[N×M] fp32 | w_packed = M×K fp32 row-major |
+//                     x_q8 = N×K (fp32 in REFERENCE mode; int8+NATIVE later)
+//
+// "trellis"/"q8" in the names reflect the eventual packed-compute ABI; in
+// REFERENCE mode the oracle consumes plain fp32 (the A1 consistency ladder
+// compares oracle results against NATIVE/quantized backends).
+
 const touka_tensor_ops_t *touka_cpu_backend(void);
 touka_status_t touka_cpu_backend_set_mode(touka_cpu_mode_t mode);
 
