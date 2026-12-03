@@ -114,42 +114,71 @@ int main(int argc, char **argv) {
         const uint32_t KV = 8u, D = 128u, HQ = 24u;
         const float decay = 0.99f;
         const uint32_t TOKENS = 64u;
-        float *q = xmalloc((size_t)HQ * D * 4);
-        float *k = xmalloc((size_t)KV * D * 4);
-        float *v = xmalloc((size_t)KV * D * 4);
-        float *state = xmalloc((size_t)KV * D * D * 4);
-        float *want = xmalloc((size_t)HQ * D * 4);
-        float *got = xmalloc((size_t)HQ * D * 4);
-        // CPU oracle: state update then readout, same order as the kernel
-        memset(state, 0, (size_t)KV * D * D * 4);
-
-        touka_buf_t dq = ops->buf_alloc((size_t)HQ * D * 4, 0);
-        touka_buf_t dk = ops->buf_alloc((size_t)KV * D * 4, 0);
-        touka_buf_t dv = ops->buf_alloc((size_t)KV * D * 4, 0);
-        touka_buf_t dst_ = ops->buf_alloc((size_t)KV * D * D * 4, 0);
-        touka_buf_t do_ = ops->buf_alloc((size_t)HQ * D * 4, 0);
-        // zero the device state
-        void *z = ops->pinned_alloc((size_t)KV * D * D * 4);
-        memset(z, 0, (size_t)KV * D * D * 4);
-        ops->h2d_async(dst_, 0, z, (size_t)KV * D * D * 4, 0);
-        ops->pinned_free(z);
-        ops->sync_stream(0);
-
-        double t0 = 0;
+        // Per-token inputs are pre-staged on device so the timed loop measures
+        // the kernel only (an earlier version did pinned_alloc + H2D per token,
+        // which dominated the measurement and reported ~1.4 ms/token).
+        const size_t qn = (size_t)HQ * D;
+        const size_t kn = (size_t)KV * D;
+        float *qb = xmalloc(qn * TOKENS * 4);
+        float *kb = xmalloc(kn * TOKENS * 4);
+        float *vb = xmalloc(kn * TOKENS * 4);
         for (uint32_t t = 0; t < TOKENS; t++) {
-            for (size_t i = 0; i < (size_t)HQ * D; i++) {
-                q[i] = pattern(i + t);
+            for (size_t i = 0; i < qn; i++) qb[(size_t)t * qn + i] = pattern(i + t);
+            for (size_t i = 0; i < kn; i++) {
+                kb[(size_t)t * kn + i] = pattern(i + t * 131u);
+                vb[(size_t)t * kn + i] = pattern(i + t * 977u);
             }
-            for (size_t i = 0; i < (size_t)KV * D; i++) {
-                k[i] = pattern(i + t * 131u);
-                v[i] = pattern(i + t * 977u);
+        }
+
+        touka_buf_t dq = stage(ops, qb, qn * TOKENS * 4);
+        touka_buf_t dk = stage(ops, kb, kn * TOKENS * 4);
+        touka_buf_t dv = stage(ops, vb, kn * TOKENS * 4);
+        touka_buf_t dst_ = ops->buf_alloc((size_t)KV * D * D * 4, 0);
+        touka_buf_t do_ = ops->buf_alloc(qn * 4, 0);
+        {
+            void *z = ops->pinned_alloc((size_t)KV * D * D * 4);
+            memset(z, 0, (size_t)KV * D * D * 4);
+            ops->h2d_async(dst_, 0, z, (size_t)KV * D * D * 4, 0);
+            ops->pinned_free(z);
+            ops->sync_stream(0);
+        }
+
+        const float *pdq = (const float *)payload_of(dq);
+        const float *pdk = (const float *)payload_of(dk);
+        const float *pdv = (const float *)payload_of(dv);
+        float *pdst = (float *)payload_of(dst_);
+        float *pdo = (float *)payload_of(do_);
+
+        const double t0 = now_s();
+        for (uint32_t t = 0; t < TOKENS; t++) {
+            const int rc = lin_attn(pdq + (size_t)t * qn, pdk + (size_t)t * kn,
+                                    pdv + (size_t)t * kn, pdst, pdo, KV, D, decay);
+            if (rc != 0) {
+                fprintf(stderr, "lin_attn launch failed rc=%d at token %u: %s\n", rc, t,
+                        ops->last_error());
+                return 2;
             }
-            // oracle
+        }
+        if (ops->sync_stream(0) != TOUKA_OK) {
+            fprintf(stderr, "lin_attn sync failed: %s\n", ops->last_error());
+            return 2;
+        }
+        const double per_tok_us = (now_s() - t0) * 1e6 / TOKENS;
+
+        // Oracle: same recurrence on the CPU, then compare the final readout.
+        float *state = xmalloc((size_t)KV * D * D * 4);
+        float *want = xmalloc(qn * 4);
+        float *got = xmalloc(qn * 4);
+        memset(state, 0, (size_t)KV * D * D * 4);
+        for (uint32_t t = 0; t < TOKENS; t++) {
+            const float *qt = qb + (size_t)t * qn;
+            const float *kt = kb + (size_t)t * kn;
+            const float *vt = vb + (size_t)t * kn;
             for (uint32_t kvh = 0; kvh < KV; kvh++) {
                 for (uint32_t r = 0; r < D; r++) {
                     for (uint32_t c = 0; c < D; c++) {
                         float *st = state + ((size_t)kvh * D + r) * D + c;
-                        *st = *st * decay + k[(size_t)kvh * D + c] * v[(size_t)kvh * D + r];
+                        *st = *st * decay + kt[(size_t)kvh * D + c] * vt[(size_t)kvh * D + r];
                     }
                 }
             }
@@ -158,51 +187,24 @@ int main(int argc, char **argv) {
                 for (uint32_t c = 0; c < D; c++) {
                     float acc = 0.0f;
                     for (uint32_t r = 0; r < D; r++) {
-                        acc += state[((size_t)kvh * D + r) * D + c] * q[(size_t)hh * D + r];
+                        acc += state[((size_t)kvh * D + r) * D + c] * qt[(size_t)hh * D + r];
                     }
                     want[(size_t)hh * D + c] = acc;
                 }
             }
-            // device
-            void *pq = ops->pinned_alloc((size_t)HQ * D * 4);
-            void *pk = ops->pinned_alloc((size_t)KV * D * 4);
-            void *pv = ops->pinned_alloc((size_t)KV * D * 4);
-            memcpy(pq, q, (size_t)HQ * D * 4);
-            memcpy(pk, k, (size_t)KV * D * 4);
-            memcpy(pv, v, (size_t)KV * D * 4);
-            ops->h2d_async(dq, 0, pq, (size_t)HQ * D * 4, 0);
-            ops->h2d_async(dk, 0, pk, (size_t)KV * D * 4, 0);
-            ops->h2d_async(dv, 0, pv, (size_t)KV * D * 4, 0);
-            ops->pinned_free(pq);
-            ops->pinned_free(pk);
-            ops->pinned_free(pv);
-            ops->sync_stream(0);
-            if (t == 0) {
-                t0 = now_s();
-            }
-            if (lin_attn((const float *)payload_of(dq), (const float *)payload_of(dk),
-                         (const float *)payload_of(dv), (float *)payload_of(dst_),
-                         (float *)payload_of(do_), KV, D, decay) != 0) {
-                fprintf(stderr, "lin_attn launch failed at token %u\n", t);
-                return 2;
-            }
-            ops->sync_stream(0);
         }
-        const double per_tok_us = (now_s() - t0) * 1e6 / (TOKENS - 1);
-        download(ops, do_, got, (size_t)HQ * D * 4);
+        download(ops, do_, got, qn * 4);
         double max_abs = 0.0, scale_ref = 1.0;
-        for (size_t i = 0; i < (size_t)HQ * D; i++) {
+        for (size_t i = 0; i < qn; i++) {
             const double d = fabs((double)got[i] - (double)want[i]);
-            if (d > max_abs) {
-                max_abs = d;
-            }
-            if (fabs((double)want[i]) > scale_ref) {
-                scale_ref = fabs((double)want[i]);
-            }
+            if (d > max_abs) max_abs = d;
+            if (fabs((double)want[i]) > scale_ref) scale_ref = fabs((double)want[i]);
         }
         const double tol = 1e-4 * scale_ref;
-        printf("LIN-ATTN decode KV=%u D=%u x%u tok: %6.1f us/tok  max_abs=%.3g (tol=%.3g) %s\n",
-               KV, D, TOKENS, per_tok_us, max_abs, tol,
+        const double state_mb = (double)KV * D * D * 4.0 / (1024.0 * 1024.0);
+        printf("LIN-ATTN decode KV=%u D=%u x%u tok: %6.1f us/tok (state %.2f MiB, "
+               "%.0f MB/tok traffic) max_abs=%.3g (tol=%.3g) %s\n",
+               KV, D, TOKENS, per_tok_us, state_mb, state_mb * 2.0, max_abs, tol,
                max_abs <= tol ? "PASS" : "FAIL");
         if (max_abs > tol) {
             fails++;
@@ -212,7 +214,7 @@ int main(int argc, char **argv) {
         ops->buf_free(dv);
         ops->buf_free(dst_);
         ops->buf_free(do_);
-        free(q); free(k); free(v); free(state); free(want); free(got);
+        free(qb); free(kb); free(vb); free(state); free(want); free(got);
     }
 
     // ==== 2) FA-tiled vs streaming split-K: S=4096 global layer ====
