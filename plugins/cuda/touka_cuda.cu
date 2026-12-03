@@ -882,54 +882,20 @@ __global__ void k_attn_fa_tile(float *scratch, const float *q, const float *K,
         nxt = tmp;
     }
 
-    // The 8 warps each hold a partial online-softmax state over their token
-    // range; merge them in shared memory (same algebra as k_attn_merge) so a
-    // single consistent state is written to the split scratch slot.
-    __shared__ float warp_m[8][3];
-    __shared__ float warp_l[8][3];
-    __shared__ float warp_acc[8][3][8]; // per_lane <= 8
-    if (lane == 0u) {
-        #pragma unroll
-        for (unsigned j = 0; j < 3u; ++j) {
-            warp_m[warp][j] = m[j];
-            warp_l[warp][j] = l[j];
-            for (unsigned i = 0; i < per_lane; ++i) {
-                warp_acc[warp][j][i] = acc[j][i];
-            }
-        }
-    }
-    __syncthreads();
-    if (warp == 0u) {
-        #pragma unroll
-        for (unsigned j = 0; j < 3u; ++j) {
-            float mm = -INFINITY;
-            float ll = 0.0f;
-            float aacc[8];
-            for (unsigned i = 0; i < per_lane; ++i) {
-                aacc[i] = 0.0f;
-            }
-            for (unsigned w = 0; w < warps; ++w) {
-                const float m2 = warp_m[w][j];
-                const float l2 = warp_l[w][j];
-                if (l2 <= 0.0f) {
-                    continue;
-                }
-                const float new_m = fmaxf(mm, m2);
-                const float s_old = __expf(mm - new_m);
-                const float s_new = __expf(m2 - new_m);
-                ll = ll * s_old + l2 * s_new;
-                for (unsigned i = 0; i < per_lane; ++i) {
-                    aacc[i] = aacc[i] * s_old + warp_acc[w][j][i] * s_new;
-                }
-                mm = new_m;
-            }
-            float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) +
-                                     (kvh * 3u + j)) * stride);
-            dst[0] = mm;
-            dst[1] = ll;
-            for (unsigned i = 0; i < per_lane; ++i) {
-                dst[2u + lane + i * 32u] = aacc[i];
-            }
+    // Each warp holds a partial online-softmax state over its token range, and
+    // acc[] is per-lane (each lane owns columns lane, lane+32, ...). Write every
+    // warp's partial to its own scratch slot — lane-parallel, no cross-warp
+    // reduction needed in this kernel — and let k_attn_merge fold the 8x more
+    // slots (total = splits * warps).
+    #pragma unroll
+    for (unsigned j = 0; j < 3u; ++j) {
+        const size_t slot = (static_cast<size_t>(blockIdx.y) * warps + warp) * (KV * 3u) +
+                            (kvh * 3u + j);
+        float *dst = scratch + slot * stride;
+        dst[0] = m[j];
+        dst[1] = l[j];
+        for (unsigned i = 0; i < per_lane; ++i) {
+            dst[2u + lane + i * 32u] = acc[j][i];
         }
     }
 }
@@ -2257,7 +2223,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
         g_attn_scratch[0], dQ, dKPages, dVPages, dBlockTable, KV, D, P, pages, start, S, chunk,
         static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
-        dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
+        dOut, g_attn_scratch[0], KV, D, splits * warps, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();
 }
 
@@ -2293,7 +2259,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_k8v4_dev(
         g_attn_scratch[0], dQ, dK8, dV4, dPageScale, dBlockTable, KV, D, P, pages, start, S,
         chunk, static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
-        dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
+        dOut, g_attn_scratch[0], KV, D, splits * warps, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();
 }
 
@@ -2326,9 +2292,11 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_fa_dev(
     const uint32_t hq = KV * 3u;
     const uint32_t span = S - start;
     const uint32_t splits = attn_split_count(span);
+    const uint32_t warps = 8u; // blockDim 256 / 32 — each warp writes its own slot
     const size_t stride = (size_t)D + 2u;
     size_t need = 0;
-    if (touka_mul_ovf((size_t)splits * hq, stride, &need)) {
+    if (touka_mul_ovf((size_t)splits * warps, &need) || touka_mul_ovf(need, hq, &need) ||
+        touka_mul_ovf(need, stride, &need)) {
         return -4;
     }
     const touka_status_t sst = attn_ensure_scratch(0u, need);
@@ -2368,7 +2336,7 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_fa_dev(
         g_attn_scratch[0], dQ, dK, dV, KV, D, S, start, chunk,
         static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
-        dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
+        dOut, g_attn_scratch[0], KV, D, splits * warps, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();
 }
 
