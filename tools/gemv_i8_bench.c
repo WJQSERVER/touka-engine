@@ -37,6 +37,14 @@ static int8_t rnd8(void) {
     rng ^= rng << 17;
     return (int8_t)((rng >> 32) & 0xFF);
 }
+// Weight-like nibble values keep |dot| < 2^23 at K=4096, so fp32 output is
+// exactly representable and a bit-exact oracle check is meaningful.
+static int8_t rnd4(void) {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return (int8_t)(((rng >> 32) & 0xF) - 8);
+}
 static float now_s(void) {
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
@@ -73,7 +81,7 @@ int main(int argc, char **argv) {
     const size_t bytes_w8 = (size_t)M * K;
     int8_t *a8 = malloc(bytes_w8);
     int8_t *x8 = malloc(K);
-    for (size_t i = 0; i < bytes_w8; i++) a8[i] = rnd8();
+    for (size_t i = 0; i < bytes_w8; i++) a8[i] = rnd4();
     for (uint32_t i = 0; i < K; i++) x8[i] = rnd8();
 
     void *dW8 = ops->buf_alloc(bytes_w8, 0);
@@ -89,27 +97,63 @@ int main(int argc, char **argv) {
 
     int8_t *dA8 = (int8_t *)payload_of(dW8);
     int8_t *dX8p = (int8_t *)payload_of(dX8);
-    float *dO8 = (float *)payload_of(dO8);
+    float *pO8 = (float *)payload_of(dO8);
     if (!dA8 || !dX8p || !dO8) {
         fprintf(stderr, "payload lookup failed\n");
         return 2;
     }
 
     for (uint32_t i = 0; i < 3; i++) {  // warmup
-        gemv_i8(dA8, dX8p, dO8, M, K);
+        gemv_i8(dA8, dX8p, pO8, M, K);
     }
     ops->sync_stream(0);
 
     const float t0 = now_s();
     for (uint32_t i = 0; i < iters; i++) {
-        gemv_i8(dA8, dX8p, dO8, M, K);
+        gemv_i8(dA8, dX8p, pO8, M, K);
     }
     ops->sync_stream(0);
     const float t1 = now_s();
     const double per = (double)(t1 - t0) / iters;
     const double bw = (double)(bytes_w8 + K) / per / 1e9;
-    printf("INT8 dp4a gemv  M=%u K=%u: %8.1f us  %6.1f GB/s  out[0]=%.1f\n", M, K,
-           per * 1e6, bw, dO8[0]);
+    printf("INT8 dp4a gemv  M=%u K=%u: %8.1f us  %6.1f GB/s\n", M, K, per * 1e6, bw);
+
+    // bit-exact check against the host int oracle (the CPU REFERENCE contract)
+    {
+        const size_t obytes = (size_t)M * 4;
+        void *pinned_out = ops->pinned_alloc(obytes);
+        float *host_out = (float *)malloc(obytes);
+        if (!pinned_out || !host_out) {
+            fprintf(stderr, "OOM (verification buffers)\n");
+            return 2;
+        }
+        if (ops->d2h_async(pinned_out, dO8, 0, obytes, 0) != 0 ||
+            ops->sync_stream(0) != 0) {
+            fprintf(stderr, "d2h verification failed: %s\n", ops->last_error());
+            return 2;
+        }
+        memcpy(host_out, pinned_out, obytes);
+        uint32_t bad = 0;
+        for (uint32_t m = 0; m < M; m++) {
+            int acc = 0;
+            for (uint32_t k = 0; k < K; k++) {
+                acc += (int)a8[(size_t)m * K + k] * (int)x8[k];
+            }
+            if (host_out[m] != (float)acc) {
+                if (bad < 3) {
+                    fprintf(stderr, "mismatch m=%u got=%.1f want=%d\n", m, host_out[m], acc);
+                }
+                bad++;
+            }
+        }
+        printf("INT8 dp4a verify M=%u K=%u: mismatches=%u %s\n", M, K, bad,
+               bad == 0 ? "PASS" : "FAIL");
+        ops->pinned_free(pinned_out);
+        free(host_out);
+        if (bad != 0) {
+            return 1;
+        }
+    }
 
     ops->shutdown();
     ops->pinned_free(pw);
