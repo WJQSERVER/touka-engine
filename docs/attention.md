@@ -24,7 +24,8 @@
 | CUDA 早期 3-pass | 每 head 一线程，3 次扫 K/V | 553 ms | 2.21 s |
 | CUDA 融合单 pass | 每 head 一线程 + shared 累加器 | 12.8 ms | 50.9 ms |
 | CUDA warp-per-head | 每 head 一 warp，寄存器累加器 | 1.03 ms | 4.08 ms |
-| VK 融合单 pass（GLSL） | 每 invocation 一 head + local 累加器 | 28.8 ms | 91 ms |
+| **CUDA split-K + merge（现行）** | 每 kv head 一 warp，3 个 query head 共享 K/V | **909 µs** | **938 µs** |
+| VK 融合单 pass（GLSL） | 每 invocation 一 head + local 累加器 | 23.6 ms | 98.3 ms |
 
 CUDA 侧现为 **split-K + merge**：token 区间切块后各 block 产出 partial online-softmax 状态，
 再由 merge kernel 合并（合并代数由 `tests/test_attn_split_merge.c` 在 CI 中固定）。
@@ -39,8 +40,9 @@ query head 共享读取（消除 3× 冗余流量）。
 |---|---|---|---|
 | 每 head 一线程（串行） | 62.5 ms | 1.65 s | 0.6 GB/s |
 | warp-per-head（寄存器累加器） | 7.7 ms | 158 ms | 6.8 GB/s |
-| + split-K/merge（≤64 splits） | **4.0 ms** | 14.3 ms | 75.1 GB/s |
-| + 3 个 query head 共享 K/V 读取 | 7.7 ms* | **11.8 ms** | **90.8 GB/s** |
+| + split-K/merge（≤64 splits） | 4.0 ms | 14.3 ms | 75.1 GB/s |
+| + 3 个 query head 共享 K/V 读取 | 7.7 ms* | 11.8 ms | 90.8 GB/s |
+| **+ splits 调优（512 tok/片，上限 256 片）** | **2.02 ms** | **10.92 ms** | **98.4 GB/s** |
 
 \* 小 S 时 split 数不足导致并行度下降（后续把 split 下限改为 512 tokens/片、上限 256 片修正）。
 

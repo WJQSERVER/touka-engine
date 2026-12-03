@@ -37,7 +37,7 @@ Windows：从 [LLVM 23.1.0 release](https://github.com/llvm/llvm-project/release
 | Phase | 内容 | 状态 |
 |---|---|---|
 | 1 | C23 底座、PAL、lamq-loader、CPU 后端（REFERENCE/NATIVE）、tokenizer、格式规范 DRAFT、CI | ✅ 底座完成；W2 算子 oracle 4/5 落地（l18 待真实格式）+ 全链路冒烟 |
-| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | ✅ fp16 HMMA GEMM **117.9 GFLOP/s**（2.4× fp32），int8 IMMA GEMM 三组 bit-exact，int8 DP4A GEMV **68.3 µs / 245.7 GB/s**（vs fp32 796.5 µs，~11.6×，bit-exact），单 pass 在线 softmax attn **12.8 ms / 50.9 ms**（vs 3-pass 553 ms / 2.21 s，~43×），VK 同构 shader lavapipe **28.8 ms / 91 ms**（~47–60×），MoE 并行 expert dispatch **52.6 ms → 2.18 ms**（~24×），fused QKV **126.5 µs**（vs 三 launch 368.9 µs，~2.9×，bit-exact）；全算子 **T4 ALL GREEN**（CUDA 5/5 + VK 5/5）|
+| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | ✅ fp16 HMMA GEMM **117.9 GFLOP/s**（2.4× fp32），int8 IMMA GEMM 三组 bit-exact，int8 DP4A GEMV **68.3 µs / 245.7 GB/s**（vs fp32 796.5 µs，~11.6×，bit-exact），单 pass 在线 softmax attn **909 µs / 938 µs**（vs 3-pass 553 ms / 2.21 s，~600–2360×；含 split-K + 3-head 共享 K/V），VK 同构 shader lavapipe **23.6 ms / 98.3 ms**，MoE 并行 expert dispatch **52.6 ms → 2.18 ms**（~24×），fused QKV **111–126 µs**（vs 三 launch 317–369 µs，~2.9×，bit-exact），128K 分页 attention **10.9 ms / 98.4 GB/s**（vs 串行 1.65 s，~150×）；全算子 **T4 ALL GREEN**（CUDA 5/5 + VK 5/5）|
 | 3 | Vulkan 后端（4 × SPIR-V，#embed 内嵌）、防 Swap pager、kslot 调度 | 🚧 骨架 + 传输链路（真实 iGPU 验证）、SPIR-V gemv（A3 PASS 6.7e-06）、批量流模型、水位线执行器 + kslot pager 完成；gemm/attn/moe GLSL 待落地 |
 | 4 | DSpark、OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、CLI 完整化 | ⏳ |
 

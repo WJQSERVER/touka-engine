@@ -32,17 +32,28 @@ colab run --gpu T4 --session touka-t4 --timeout 600 colab/gemv_debug.py
 |---|---|---|
 | CUDA 3-pass（原始） | 553 ms | 2.21 s |
 | CUDA 融合单 pass（shared 累加器） | 12.8 ms | 50.9 ms |
-| VK 融合单 pass（GLSL，lavapipe） | 28.8 ms | 91 ms |
+| CUDA warp-per-head（寄存器累加器） | 1.03 ms | 4.08 ms |
+| **CUDA + split-K/merge（现行）** | **909 µs** | **938 µs** |
+| VK 融合单 pass（GLSL，lavapipe） | 23.6 ms | 98.3 ms |
+
+CUDA 侧现为 split-K + merge：token 区间切块后各 block 产出 partial online-softmax 状态，
+再由 merge kernel 合并（合并代数由 `tests/test_attn_split_merge.c` 在 CI 中固定）。
+3 个 query head 共享同一 kv head 的 K/V 行读取（每 kv head 一 warp），消除 3× 冗余流量。
 
 ## 4. 分页 attention（plugin 私有导出，v1 vtable 不变）
 
 P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known-answer 对拍。
+同一 kv head 的 K/V 页由 3 个 query head 共享读取（消除 3× 冗余流量）。
 
 | 实现 | S=4096 | S=131072 | 有效带宽 |
 |---|---|---|---|
 | 每 head 一线程（串行） | 62.5 ms | 1.65 s | 0.6 GB/s |
 | warp-per-head | 7.7 ms | 158 ms | 6.8 GB/s |
 | + split-K/merge（≤64 splits） | 4.0 ms | 14.3 ms | 75.1 GB/s |
+| + 3 个 query head 共享 K/V 读取 | 7.7 ms* | 11.8 ms | 90.8 GB/s |
+| **+ splits 调优（512 tok/片，上限 256 片）** | **2.02 ms** | **10.92 ms** | **98.4 GB/s** |
+
+\* 小 S 时 split 数不足导致并行度下降（后续把 split 下限改为 512 tokens/片、上限 256 片修正）。
 
 ## 5. MoE / QKV
 
@@ -57,6 +68,7 @@ P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known
   继续优化的空间在**权重位宽**（4-bit trellis 可再省 50% 流量），不在算子本身。
 - **prefill 是算力受限**：HMMA 117.9 GFLOP/s；INT8 IMMA 已 bit-exact，量化 prefill 待 K8V4 定稿。
 - **attention 的收益来自算法结构而非硬件**：3-pass→单 pass 省掉 O(SD²)；
-  split-K 把 24 个 head 摊到 64 个 block；共享 K/V 读取可再省 3× 流量。
+  split-K 把 24 个 head 摊到最多 256 个 block；共享 K/V 读取再省 3× 流量。
+  128K 分页已达 98.4 GB/s（T4 峰值 ~320 GB/s 的 31%），剩余空间在 Q/K/V 分块 tiling 与张量核。
 - **MoE/QKV 的收益来自并行度与 launch 数**：单线程 FFN → 每专家 256 线程；
   3 次 launch → 1 次 launch。
