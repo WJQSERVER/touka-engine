@@ -251,6 +251,75 @@ __global__ void k_gemm_imma_int8(const signed char *A, const signed char *B, flo
     }
 }
 
+// ---- native int8 IMMA GEMM (sm_75: mma.sync.m8n8k16 via wmma 16x16x16 s8) ----------
+// Same tiling as the fp16 path; A/B fragments are native signed char.
+// Layouts mirror the fp16 kernel: sA[k][m] (col_major A), sB[k][n] (row_major B).
+// Leading dimensions must be multiples of 16 elements for s8 fragments.
+constexpr int IMMA16_BK = 32;
+
+__global__ void k_gemm_imma_native(const signed char *A, const signed char *B, float *out,
+                                   unsigned M, unsigned N, unsigned K) {
+    __shared__ alignas(32) signed char sA[32][IMMA_BM + 16]; // ldm = 80 (mult of 16)
+    __shared__ alignas(32) signed char sB[32][IMMA_BN + 16];
+    __shared__ alignas(32) int32_t sC[IMMA_BM][IMMA_BN + 8];
+
+    const unsigned block_m = blockIdx.x * IMMA_BM;
+    const unsigned block_n = blockIdx.y * IMMA_BN;
+    const int warp_id = threadIdx.x / 32;
+    const int warp_m = warp_id % 4;
+    const int warp_n = warp_id / 4;
+    const int wm = warp_m * 16;
+    const int wn = warp_n * 32;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int32_t> acc[2];
+    wmma::fill_fragment(acc[0], 0);
+    wmma::fill_fragment(acc[1], 0);
+
+    for (unsigned k0 = 0; k0 < K; k0 += IMMA16_BK) {
+        for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA16_BK; idx += blockDim.x) {
+            const unsigned r = idx / IMMA16_BK;
+            const unsigned c = idx % IMMA16_BK;
+            const unsigned gm = block_m + r;
+            const unsigned gk = k0 + c;
+            sA[c][r] = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
+        }
+        for (unsigned idx = threadIdx.x; idx < IMMA_BN * IMMA16_BK; idx += blockDim.x) {
+            const unsigned r = idx / IMMA16_BK;
+            const unsigned c = idx % IMMA16_BK;
+            const unsigned gn = block_n + r;
+            const unsigned gk = k0 + c;
+            sB[c][r] = (gn < N && gk < K) ? B[(size_t)gn * K + gk] : (signed char)0;
+        }
+        __syncthreads();
+
+        for (unsigned k16 = 0; k16 < IMMA16_BK; k16 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::col_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
+            wmma::load_matrix_sync(fa, &sA[k16][wm], IMMA_BM + 16);
+#pragma unroll
+            for (int jj = 0; jj < 2; jj++) {
+                wmma::load_matrix_sync(fb, &sB[k16][wn + jj * 16], IMMA_BN + 16);
+                wmma::mma_sync(acc[jj], fa, fb, acc[jj]);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int jj = 0; jj < 2; jj++) {
+        wmma::store_matrix_sync(&sC[wm][wn + jj * 16], acc[jj], IMMA_BN + 8, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (unsigned idx = threadIdx.x; idx < IMMA_BM * IMMA_BN; idx += blockDim.x) {
+        const unsigned r = idx / IMMA_BN;
+        const unsigned c = idx % IMMA_BN;
+        const unsigned gm = block_m + r;
+        const unsigned gn = block_n + c;
+        if (gm < M && gn < N) {
+            out[(size_t)gn * M + gm] = (float)sC[r][c];
+        }
+    }
+}
+
 // Standalone INT8 IMMA GEMM entry (validation only — the vtable ABI stays frozen;
 // the real loader will call the equivalent packed-weight path once the quant
 // format lands in docs/model-format.md).
@@ -290,7 +359,11 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gemm_int8_imma(
     }
     {
         const dim3 grid((M + IMMA_BM - 1u) / IMMA_BM, (N + IMMA_BN - 1u) / IMMA_BN);
-        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K);
+#if defined(TOUKA_IMMA_NATIVE) && TOUKA_IMMA_NATIVE
+        k_gemm_imma_int8<<<grid, 256>>>(dA, dB, dC, M, N, K); // fp16-convert fallback (validated)
+#else
+        k_gemm_imma_native<<<grid, 256>>>(dA, dB, dC, M, N, K); // native sm_75 IMMA
+#endif
         e = cudaDeviceSynchronize();
     }
     if (e != cudaSuccess) {
