@@ -68,6 +68,12 @@
 执行路径可以在不变更 ABI 的前提下演进（插件 vtable 冻结的是算子签名，不是内核实现）；
 上表是**算子/数据通路层面的决定**，不是最终 bitstream 布局。
 
+实测基线（Tesla T4 / sm_75，2026-12-03，`colab/t4_validate.py`，M=K=4096）：
+int8 DP4A GEMV **68.3 µs / 245.7 GB/s**，host int oracle 对拍 `mismatch=0`；
+同尺寸 fp32 GEMV 796.5 µs / 10.5 GFLOP/s（约 **11.6×** 加速）。
+fp16 HMMA GEMM 117.9 GFLOP/s；int8 IMMA GEMM 三组 `max_abs_err=0`。
+CUDA 5 算子 + VK 5 算子 A3 ladder 全 PASS。
+
 ### 5.2 位流布局（DRAFT-TBD，待官方仓库对拍）
 
 - 码本条目数：`4096`（`TOUKA_TRELLIS_CODEBOOK`）；码本驻留 shared memory，dequant 时按

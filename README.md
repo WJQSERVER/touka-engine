@@ -37,7 +37,7 @@ Windows：从 [LLVM 23.1.0 release](https://github.com/llvm/llvm-project/release
 | Phase | 内容 | 状态 |
 |---|---|---|
 | 1 | C23 底座、PAL、lamq-loader、CPU 后端（REFERENCE/NATIVE）、tokenizer、格式规范 DRAFT、CI | ✅ 底座完成；W2 算子 oracle 4/5 落地（l18 待真实格式）+ 全链路冒烟 |
-| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | 🚧 fp16 HMMA GEMM（`wmma m16n16k16`，**117.7 GFLOP/s，2.4× fp32 基线**）+ 全算子 **T4 ALL GREEN**；VK 侧 lavapipe 双端对拍通过（moe ids 偏移 bug 已修）|
+| 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | ✅ fp16 HMMA GEMM **117.9 GFLOP/s**（2.4× fp32），int8 IMMA GEMM 三组 bit-exact，int8 DP4A GEMV **68.3 µs / 245.7 GB/s**（vs fp32 796.5 µs，~11.6×，bit-exact）；全算子 **T4 ALL GREEN**（CUDA 5/5 + VK 5/5）|
 | 3 | Vulkan 后端（4 × SPIR-V，#embed 内嵌）、防 Swap pager、kslot 调度 | 🚧 骨架 + 传输链路（真实 iGPU 验证）、SPIR-V gemv（A3 PASS 6.7e-06）、批量流模型、水位线执行器 + kslot pager 完成；gemm/attn/moe GLSL 待落地 |
 | 4 | DSpark、OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、CLI 完整化 | ⏳ |
 
@@ -51,7 +51,7 @@ CI：GitHub Actions 双平台（ubuntu-24.04 clang-23 / windows-2025 clang-23.1.
 | 单元 | json / loader（含路径穿越、sha256 负例）/ tokenizer / sha256（NIST 向量）/ cpu backend / smoke | ✅ 10 套件 |
 | A1 op 级 | REFERENCE oracle（gemv、gemm、GQA-3 attn、fused MoE）vs NATIVE/量化后端 | ✅ oracle 就位，NATIVE 待 AVX2 |
 | A2 模型级 | 全链路 mini-forward golden 快照（loader → gemv → attn → MoE） | ✅ |
-| A3 后端级 | cuda/vk vs cpu-native（T4/6650 XT 实测） | ✅ T4 首跑：CUDA fp32 gemv vs oracle `max_abs_diff=6.7e-06`（2026-12-03，`colab run --gpu T4 --timeout 600 colab/t4_validate.py`） |
+| A3 后端级 | cuda/vk vs cpu-native（T4/6650 XT 实测） | ✅ T4 全绿：CUDA 5 算子 + VK 5 算子；fp32 gemv `max_abs_diff=6.7e-06`，int8 DP4A gemv `mismatch=0`（2026-12-03，`colab run --gpu T4 --session touka-t4 --timeout 900 colab/t4_validate.py`） |
 
 ## 目录结构
 
