@@ -120,6 +120,19 @@ static inline bool touka_tensor_ops_valid(const touka_tensor_ops_t *ops) {
            ops->l18_hybrid_memory != nullptr;
 }
 
+// ---- plugin entry contract (charter §3.3) ---------------------------------------
+// Every backend plugin (.so / .dll) must export exactly this symbol:
+//     const touka_tensor_ops_t *touka_tensor_plugin(void);
+// The host validates the returned vtable (abi_version + struct_size + all
+// members) before routing any operator through it.
+#if defined(_WIN32)
+#define TOUKA_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#define TOUKA_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
+typedef const touka_tensor_ops_t *(*touka_plugin_entry_fn)(void);
+
 #ifdef __cplusplus
 }
 #endif

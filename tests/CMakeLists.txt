@@ -1,7 +1,7 @@
 function(touka_add_test name)
     add_executable(${name} ${name}.c)
     target_link_libraries(${name} PRIVATE touka_util touka_pal touka_loader touka_backend_cpu
-                                          touka_testutil)
+                                          touka_testutil touka_runtime)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -15,3 +15,10 @@ touka_add_test(test_cpu_ops)
 touka_add_test(test_cpu_attn)
 touka_add_test(test_cpu_moe)
 touka_add_test(test_mini_forward)
+touka_add_test(test_backend_loader)
+
+# Test plugin exercising the host-side dlopen/ABI machinery (no CUDA needed).
+add_library(touka_fake_plugin MODULE fake_plugin.c)
+target_link_libraries(touka_fake_plugin PRIVATE touka_backend_cpu)
+target_compile_definitions(test_backend_loader PRIVATE
+    TOUKA_TEST_PLUGIN_PATH="$<TARGET_FILE:touka_fake_plugin>")

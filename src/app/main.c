@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // touka CLI entry point. Phase 1 ships `version` and `verify`; the remaining
 // subcommands are charter deliverables of later phases (see docs/).
+#include "touka/backend_loader.h"
 #include "touka/loader.h"
 #include "touka/log.h"
 #include "touka/status.h"
@@ -16,11 +17,12 @@ static int usage(const char *argv0) {
             "usage:\n"
             "  %s version              print version + tensor ABI level\n"
             "  %s verify <model-dir>   open a LAMQ repo, validate structure, list tensors\n"
+            "  %s backends [plugin]    probe NVIDIA driver; optionally test-load a plugin\n"
             "\n"
             "planned (not yet implemented):\n"
             "  run / chat / serve / bench  (Phase 4)\n"
             "  pack                        (Phase 1 W2, test infrastructure)\n",
-            touka_version_string(), argv0, argv0);
+            touka_version_string(), argv0, argv0, argv0);
     return 2;
 }
 
@@ -84,6 +86,31 @@ int main(int argc, char **argv) {
             return usage(argv[0]);
         }
         return cmd_verify(argv[2]);
+    }
+    if (strcmp(cmd, "backends") == 0) {
+        bool nv = false;
+        const touka_status_t st = touka_backend_probe_nvidia(&nv);
+        if (st != TOUKA_OK) {
+            TOUKA_LOGE("nvidia probe failed: %s", touka_status_str(st));
+            return 1;
+        }
+        printf("nvidia driver (%s): %s\n", touka_backend_cuda_driver_name(),
+               nv ? "available -> tensor ops route to the CUDA plugin" : "absent -> Vulkan/CPU base");
+        // Optional explicit plugin load check: touka backends <plugin-path>
+        if (argc == 3) {
+            const touka_tensor_ops_t *ops = nullptr;
+            const touka_status_t lst = touka_backend_load(argv[2], &ops);
+            if (lst != TOUKA_OK) {
+                TOUKA_LOGE("plugin load failed: %s (%s)", argv[2], touka_status_str(lst));
+                return 1;
+            }
+            touka_caps_t caps;
+            ops->get_caps(&caps);
+            printf("plugin: %s (abi v%u, backend=%s, arch=%s, streams=%u)\n", argv[2],
+                   (unsigned)ops->abi_version, caps.backend_name, caps.arch_name,
+                   (unsigned)caps.max_streams);
+        }
+        return 0;
     }
 
     TOUKA_LOGE("command '%s' is not implemented in the Phase 1 skeleton", cmd);

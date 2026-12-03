@@ -26,6 +26,10 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# Host static libs get linked into backend plugins (.so/.dll); PIC is required
+# for that (e.g. thread_local relocations in shared objects).
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 option(TOUKA_BUILD_TESTS "Build unit tests" ON)
 option(TOUKA_WERROR "Treat all warnings as errors (charter: zero-warning builds)" ON)
 
