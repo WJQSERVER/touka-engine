@@ -530,18 +530,24 @@ __global__ void k_attn_gqa3_fp32(float *out, const float *q, const float *K, con
 __global__ void k_attn_paged(float *out, const float *q, const float *kp, const float *vp,
                              const int32_t *block_table, unsigned KV, unsigned D, unsigned S,
                              unsigned P, unsigned max_pages, unsigned start) {
-    extern __shared__ float shared_acc[];
-    const unsigned hq = KV * 3u;
-    const unsigned h = blockIdx.x * blockDim.x + threadIdx.x;
-    if (h >= hq) {
+    // One warp per query head: 32 lanes split D (D % 32 == 0, D <= 256), so
+    // each lane owns at most 8 output accumulators in registers. Dot scores
+    // are reduced with butterfly shuffles; attention state (m, l) is warp-
+    // uniform. This replaces the 24-thread serial version, which was latency
+    // bound at <1 GB/s on the 128K paged path.
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned h = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (h >= KV * 3u) {
         return;
     }
     const unsigned kvh = h / 3u;
     const float *qh = q + static_cast<size_t>(h) * D;
     const float scale = rsqrtf(static_cast<float>(D));
-    float *acc = shared_acc + static_cast<size_t>(h) * D;
-    for (unsigned j = 0; j < D; ++j) {
-        acc[j] = 0.0f;
+    const unsigned per_lane = D >> 5;
+    float acc[8];
+    for (unsigned i = 0; i < per_lane; ++i) {
+        acc[i] = 0.0f;
     }
     float m = -INFINITY;
     float l = 0.0f;
@@ -557,29 +563,36 @@ __global__ void k_attn_paged(float *out, const float *q, const float *kp, const 
                             static_cast<size_t>(off) * D;
         const float *kt = kp + base;
         const float *vt = vp + base;
-        float s = 0.0f;
-        for (unsigned j = 0; j < D; ++j) {
-            s += qh[j] * kt[j];
+        float local = 0.0f;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            const unsigned j = lane + i * 32u;
+            local += qh[j] * kt[j];
         }
-        s *= scale;
+        #pragma unroll
+        for (unsigned off_s = 16; off_s > 0; off_s >>= 1) {
+            local += __shfl_xor_sync(0xffffffffu, local, (int)off_s, 32);
+        }
+        float s = local * scale;
         if (s > m) {
             const float r = __expf(m - s);
             l *= r;
-            for (unsigned j = 0; j < D; ++j) {
-                acc[j] *= r;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                acc[i] *= r;
             }
             m = s;
         }
-        const float p = __expf(s - m);
-        l += p;
-        for (unsigned j = 0; j < D; ++j) {
-            acc[j] += p * vt[j];
+        const float pr = __expf(s - m);
+        l += pr;
+        for (unsigned i = 0; i < per_lane; ++i) {
+            const unsigned j = lane + i * 32u;
+            acc[i] += pr * vt[j];
         }
     }
     const float inv = 1.0f / l;
     float *oh = out + static_cast<size_t>(h) * D;
-    for (unsigned j = 0; j < D; ++j) {
-        oh[j] = acc[j] * inv;
+    for (unsigned i = 0; i < per_lane; ++i) {
+        const unsigned j = lane + i * 32u;
+        oh[j] = acc[i] * inv;
     }
 }
 
@@ -1299,9 +1312,11 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
     if (need_pages > pages) {
         return -2;
     }
+    if (D % 32u != 0 || D > 256u) {
+        return -3; // warp-per-head requires D multiple of 32, <= 256
+    }
     const uint32_t hq = KV * 3u;
-    const size_t smem_bytes = (size_t)hq * D * sizeof(float);
-    k_attn_paged<<<1, hq, smem_bytes, g_streams[0]>>>(
+    k_attn_paged<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
         dOut, dQ, dKPages, dVPages, dBlockTable, KV, D, S, P, pages, start);
     return (int)cudaGetLastError();
 }
