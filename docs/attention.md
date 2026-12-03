@@ -27,7 +27,16 @@
 
 分页路径（plugin 私有导出 `touka_tensor_attn_paged_dev`，v1 vtable 不变）：
 页大小 P=16 tokens，block table 做逻辑页→物理页置换（验证分页确实生效），
-known-answer 对拍 CPU oracle（容差 2e-3 相对误差）。
+known-answer 对拍 CPU oracle（容差 2e-3 相对误差）。同一 query head 的 K/V 页由 3 个
+query head 共享读取（当前无跨 warp 复用），故有效带宽低于峰值。
+
+| 分页实现 | S=4096 | S=131072 | 有效带宽 |
+|---|---|---|---|
+| 每 head 一线程（串行） | 62.5 ms | 1.65 s | 0.6 GB/s |
+| warp-per-head（寄存器累加器） | 7.7 ms | 158 ms | 6.8 GB/s |
+| + split-K/merge（≤64 splits） | **4.0 ms** | **14.3 ms** | **75.1 GB/s** |
+
+合并代数已用本地 Python 复现验证（partial online softmax 合并 vs 单遍结果误差 2.4e-17）。
 
 ## 3. 架构约束
 
@@ -42,6 +51,8 @@ known-answer 对拍 CPU oracle（容差 2e-3 相对误差）。
 
 1. **Q/K/V 分块 tiling（真正的 FA 内核）**：按 tile 载入 K/V 到 SRAM，循环内做 QKᵀ→softmax→PV，
    消除对 global 内存的重复依赖；fp16 HMMA 路径可复用已验证的 `wmma` 片段。
+   当前分页路径的 3 个 query head 会重复读同一份 K/V 页，shared-memory tile 可直接省掉这 3× 流量
+   （75 GB/s → 理论上限 ~225 GB/s）。
 2. **K8V4 量化 FA**：等 K8V4 位流定稿后，走 int8 dot + LUT 解包，配合 DP4A。
 3. **张量核 PV**：`mma.m16n16k16` fp16 做 PV 累加，fp32 收尾。
 4. **warp 专门化 / CUDA graph**：进一步压 launch 与调度开销（Phase 4 serve 路径）。
