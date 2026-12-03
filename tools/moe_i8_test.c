@@ -204,10 +204,14 @@ int main(int argc, char **argv) {
                 const float *wg = e;
                 const float *wu = e + (size_t)H * I;
                 const float *wd = e + 2u * (size_t)H * I;
-                // per-row scales for the int8 semantics
                 float *sg = xmalloc((size_t)I * 4);
                 float *su = xmalloc((size_t)I * 4);
                 float *sd = xmalloc((size_t)H * 4);
+                // int8 codes: symmetric per-row quantization, same as the
+                // builder and the kernel (fp32 weights -> code, scale = amax/127)
+                int8_t *qg = xmalloc((size_t)I * H);
+                int8_t *qu = xmalloc((size_t)I * H);
+                int8_t *qd = xmalloc((size_t)H * I);
                 for (uint32_t row = 0; row < I; row++) {
                     float amax = 0.0f;
                     for (uint32_t t = 0; t < H; t++) {
@@ -218,6 +222,15 @@ int main(int argc, char **argv) {
                     }
                     sg[row] = amax > 0.0f ? amax / 127.0f : 0.0f;
                     su[row] = sg[row];
+                    const float inv = sg[row] > 0.0f ? 1.0f / sg[row] : 0.0f;
+                    for (uint32_t t = 0; t < H; t++) {
+                        float a = wg[(size_t)row * H + t] * inv;
+                        float b = wu[(size_t)row * H + t] * inv;
+                        qg[(size_t)row * H + t] =
+                            (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(a)));
+                        qu[(size_t)row * H + t] =
+                            (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(b)));
+                    }
                 }
                 for (uint32_t j = 0; j < H; j++) {
                     float amax = 0.0f;
@@ -226,14 +239,26 @@ int main(int argc, char **argv) {
                         if (v > amax) amax = v;
                     }
                     sd[j] = amax > 0.0f ? amax / 127.0f : 0.0f;
+                    const float inv = sd[j] > 0.0f ? 1.0f / sd[j] : 0.0f;
+                    for (uint32_t i = 0; i < I; i++) {
+                        float v = wd[(size_t)j * I + i] * inv;
+                        qd[(size_t)j * I + i] =
+                            (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(v)));
+                    }
                 }
                 for (uint32_t i = 0; i < I; i++) {
+                    // int8 semantics: dot on the QUANTIZED weights, then scale
                     float g = 0.0f, u = 0.0f;
-                    for (uint32_t t = 0; t < H; t++) {
-                        g += wg[(size_t)i * H + t] * hidden[t];
-                        u += wu[(size_t)i * H + t] * hidden[t];
-                    }
-                    if (pass == 1) {
+                    if (pass == 0) {
+                        for (uint32_t t = 0; t < H; t++) {
+                            g += wg[(size_t)i * H + t] * hidden[t];
+                            u += wu[(size_t)i * H + t] * hidden[t];
+                        }
+                    } else {
+                        for (uint32_t t = 0; t < H; t++) {
+                            g += (float)qg[(size_t)i * H + t] * hidden[t];
+                            u += (float)qu[(size_t)i * H + t] * hidden[t];
+                        }
                         g *= sg[i];
                         u *= su[i];
                     }
@@ -241,13 +266,20 @@ int main(int argc, char **argv) {
                 }
                 for (uint32_t j = 0; j < H; j++) {
                     float acc = 0.0f;
-                    for (uint32_t i = 0; i < I; i++) {
-                        acc += wd[(size_t)j * I + i] * act[i];
+                    if (pass == 0) {
+                        for (uint32_t i = 0; i < I; i++) {
+                            acc += wd[(size_t)j * I + i] * act[i];
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < I; i++) {
+                            acc += (float)qd[(size_t)j * I + i] * act[i];
+                        }
+                        acc *= sd[j];
                     }
-                    if (pass == 1) acc *= sd[j];
                     dst[j] += wts[kk] * acc;
                 }
                 free(sg); free(su); free(sd);
+                free(qg); free(qu); free(qd);
             }
         }
         free(act);
