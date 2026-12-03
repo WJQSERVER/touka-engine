@@ -1,0 +1,48 @@
+name: cuda-gate
+
+# CUDA plugin compile gate (charter §2.1: nvcc builds libtouka_cuda only;
+# the C23 host binary stays CUDA-free). Runtime validation happens on a
+# Colab T4 (free tier), not in CI.
+on:
+  push:
+    paths:
+      - "plugins/cuda/**"
+      - "CMakeLists.txt"
+      - "include/touka/tensor_ops.h"
+      - ".github/workflows/cuda-gate.yml"
+  pull_request:
+    paths:
+      - "plugins/cuda/**"
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # weekly: keep the gate itself green
+
+concurrency:
+  group: cuda-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nvcc-compile:
+    name: nvcc / sm_75 compile gate
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    steps:
+      - name: Install tooling (git/ninja in container)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ninja-build binutils ca-certificates
+          nvcc --version
+
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
+
+      - name: Build plugin (sm_75)
+        run: cmake --build build --target touka_cuda --parallel
+
+      - name: Verify plugin entry symbol
+        run: |
+          nm -D build/libtouka_cuda.so | grep touka_tensor_plugin
+          echo "plugin exports the touka_tensor_plugin entry"

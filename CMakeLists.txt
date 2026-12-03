@@ -32,6 +32,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(TOUKA_BUILD_TESTS "Build unit tests" ON)
 option(TOUKA_WERROR "Treat all warnings as errors (charter: zero-warning builds)" ON)
+option(TOUKA_BUILD_CUDA "Build the CUDA backend plugin (requires nvcc, CUDA Toolkit >= 12)" OFF)
 
 add_compile_options(
     -O3
@@ -58,4 +59,14 @@ add_subdirectory(src)
 add_subdirectory(tools)
 if(TOUKA_BUILD_TESTS)
     add_subdirectory(tests)
+endif()
+
+# CUDA backend plugin: built by nvcc only, never linked into the C23 host
+# binary (charter §3.3). Loaded at runtime via touka_backend_load().
+if(TOUKA_BUILD_CUDA)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    add_library(touka_cuda MODULE plugins/cuda/touka_cuda.cu)
+    set_property(TARGET touka_cuda PROPERTY CUDA_ARCHITECTURES 75)
 endif()
