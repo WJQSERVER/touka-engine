@@ -959,7 +959,9 @@ __global__ void k_lin_attn_decode(float *out, const float *q, const float *k,
         }
         const float *qh = q + static_cast<size_t>(h) * D;
         float *oh = out + static_cast<size_t>(h) * D;
-        // each lane owns 4 output columns (c = lane + i*32)
+        // each lane owns 4 output columns (c = lane + i*32); the dot runs over
+        // the state rows in shared memory (bank-conflict-free: consecutive
+        // lanes read consecutive columns of the same row).
         for (unsigned i = 0; i < per_lane; ++i) {
             const unsigned c = lane + i * 32u;
             float acc = 0.0f;
