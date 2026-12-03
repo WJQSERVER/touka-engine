@@ -64,7 +64,7 @@ static unsigned char *make_packed(const float *w_f32, uint32_t M, uint32_t K, si
     const size_t total = PACK_HDR_BYTES + payload + scale_bytes;
     unsigned char *buf = xmalloc(total);
     memset(buf, 0, total);
-    auto *h = (pack_hdr_t *)buf;
+    pack_hdr_t *h = (pack_hdr_t *)buf;
     h->magic = PACK_MAGIC;
     h->version = PACK_VERSION;
     h->dtype = PACK_DTYPE_INT8;
@@ -73,8 +73,8 @@ static unsigned char *make_packed(const float *w_f32, uint32_t M, uint32_t K, si
     h->data_off = PACK_HDR_BYTES;
     h->scale_off = (uint32_t)(PACK_HDR_BYTES + payload);
     h->flags = 0;
-    auto *q = (int8_t *)(buf + h->data_off);
-    auto *sc = (float *)(buf + h->scale_off);
+    int8_t *q = (int8_t *)(buf + h->data_off);
+    float *sc = (float *)(buf + h->scale_off);
     for (uint32_t m = 0; m < M; m++) {
         float amax = 0.0f;
         const float *row = w_f32 + (size_t)m * K;
@@ -102,9 +102,9 @@ static unsigned char *make_packed(const float *w_f32, uint32_t M, uint32_t K, si
 // promises (weight scale x activation scale), not the fp32 original.
 static void ref_from_packed(const unsigned char *packed, const float *x, float *out, uint32_t M,
                             uint32_t N, uint32_t K) {
-    const auto *h = (const pack_hdr_t *)packed;
-    const auto *q = (const int8_t *)(packed + h->data_off);
-    const auto *sc = (const float *)(packed + h->scale_off);
+    const pack_hdr_t *h = (const pack_hdr_t *)packed;
+    const int8_t *q = (const int8_t *)(packed + h->data_off);
+    const float *sc = (const float *)(packed + h->scale_off);
     for (uint32_t n = 0; n < N; n++) {
         const float *xr = x + (size_t)n * K;
         float amax = 0.0f;
