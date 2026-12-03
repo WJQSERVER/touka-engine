@@ -62,6 +62,17 @@ def main():
     # Official-geometry adaptations: linear attention, FA-tiled global, MoE 128/top-8
     sh(f"build-cuda/touka_adapt_test {plugin}")
 
+    # MoE with packed int8 weights (vtable dispatch) + traffic accounting
+    sh(f"build-cuda/touka_moe_i8_test {plugin} 2304 1152 8 128")
+    sh(f"build-cuda/touka_moe_i8_test {plugin} 512 1024 8 8")
+
+    # Real-geometry int8 prefill GEMM (same vtable call; weights decide the path)
+    sh(f"build-cuda/touka_gemm_bench {plugin} 1024 512 4096 20 0")
+    sh(f"build-cuda/touka_gemm_bench {plugin} 1024 512 4096 20 1")
+
+    # refmt decoder self-test on the host (no GPU, no repo)
+    sh(f"build-cuda/touka_refmt_decode selftest")
+
     print("\nT1/T2 validation: DONE", flush=True)
 
 

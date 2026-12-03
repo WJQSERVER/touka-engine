@@ -133,6 +133,28 @@ struct touka_pack_hdr {
 };
 static_assert(sizeof(touka_pack_hdr) == TOUKA_PACK_HDR_BYTES, "packed header must stay 64B");
 
+// MoE variant: an expert carries three matrices (gate/up IxH, down HxI), each
+// with its own int8 payload and per-row fp32 scales. Same idea as touka_pack_hdr:
+// presence of the magic selects the int8 path, absence keeps the fp32 ABI
+// contract. The header lives in device memory and is read with a D2H copy.
+#define TOUKA_PACK_MOE_MAGIC 0x514D3854u // "TQ8M"
+#define TOUKA_PACK_MOE_VERSION 1u
+
+struct touka_pack_moe_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t H;
+    uint32_t I;
+    uint32_t gate_off;     // int8 codes, I*H
+    uint32_t up_off;       // int8 codes, I*H
+    uint32_t down_off;     // int8 codes, H*I
+    uint32_t gate_scale;   // fp32 [I]
+    uint32_t up_scale;     // fp32 [I]
+    uint32_t down_scale;   // fp32 [H]
+    uint32_t reserved[6];
+};
+static_assert(sizeof(touka_pack_moe_hdr) == TOUKA_PACK_HDR_BYTES, "moe header must stay 64B");
+
 // The header lives in device memory, so it must be copied to the host before it
 // can be read. This is a 64-byte D2H on the synchronous null stream; the packed
 // buffer must be large enough to hold a header at all.
@@ -1316,6 +1338,75 @@ __global__ void k_moe_down_batched(const float *act, const float *const *eptrs,
     }
 }
 
+// int8 variants: weights arrive as int8 codes + per-row fp32 scales. The dot
+// stays fp32 (int8 x fp32 products are exact), and the row scale is applied in
+// the epilogue, matching the quantized-semantics oracle exactly.
+__global__ void k_moe_gateup_i8(const float *hidden, const float *const *eptrs,
+                                float *act, unsigned H, unsigned I) {
+    const unsigned k_idx = blockIdx.y;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps_per_block = blockDim.x >> 5;
+    const unsigned row = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (row >= I) {
+        return;
+    }
+    const auto *e = reinterpret_cast<const touka_pack_moe_hdr *>(eptrs[k_idx]);
+    const auto *codes_g = reinterpret_cast<const signed char *>(eptrs[k_idx]) + e->gate_off;
+    const auto *codes_u = reinterpret_cast<const signed char *>(eptrs[k_idx]) + e->up_off;
+    const auto *sg = reinterpret_cast<const float *>(
+        reinterpret_cast<const unsigned char *>(eptrs[k_idx]) + e->gate_scale);
+    const auto *su = reinterpret_cast<const float *>(
+        reinterpret_cast<const unsigned char *>(eptrs[k_idx]) + e->up_scale);
+    const signed char *grow = codes_g + static_cast<size_t>(row) * H;
+    const signed char *urow = codes_u + static_cast<size_t>(row) * H;
+
+    float g = 0.0f;
+    float u = 0.0f;
+    for (unsigned t = lane; t < H; t += 32u) {
+        const float hv = hidden[t];
+        g += static_cast<float>(grow[t]) * hv;
+        u += static_cast<float>(urow[t]) * hv;
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffffu, g, (int)off, 32);
+        u += __shfl_xor_sync(0xffffffffu, u, (int)off, 32);
+    }
+    if (lane == 0u) {
+        g *= sg[row];
+        u *= su[row];
+        act[static_cast<size_t>(k_idx) * I + row] = (g / (1.0f + __expf(-g))) * u;
+    }
+}
+
+__global__ void k_moe_down_i8(const float *act, const float *const *eptrs, float *scratch,
+                              unsigned top_k, unsigned H, unsigned I) {
+    const unsigned k_idx = blockIdx.y;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps_per_block = blockDim.x >> 5;
+    const unsigned row = blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    if (row >= H) {
+        return;
+    }
+    const auto *e = reinterpret_cast<const touka_pack_moe_hdr *>(eptrs[k_idx]);
+    const auto *codes = reinterpret_cast<const signed char *>(eptrs[k_idx]) + e->down_off;
+    const auto *sd = reinterpret_cast<const float *>(
+        reinterpret_cast<const unsigned char *>(eptrs[k_idx]) + e->down_scale);
+    const signed char *drow = codes + static_cast<size_t>(row) * I;
+    const float *a = act + static_cast<size_t>(k_idx) * I;
+    float acc = 0.0f;
+    for (unsigned i = lane; i < I; i += 32u) {
+        acc += static_cast<float>(drow[i]) * a[i];
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, (int)off, 32);
+    }
+    if (lane == 0u) {
+        scratch[static_cast<size_t>(k_idx) * H + row] = acc * sd[row];
+    }
+}
+
 __global__ void k_moe_reduce_fp32(float *hidden, const float *scratch, const float *wts,
                                   unsigned top_k, unsigned H) {
     const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1900,6 +1991,26 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
             }
             g_moe_ptrs_cap = top_k;
         }
+        // Decide fp32 vs packed-int8 by reading each expert's 64-byte header
+        // (D2H: the header lives in device memory, like touka_pack_hdr). A
+        // single batched launch needs one uniform protocol, so all-or-nothing.
+        bool all_i8 = top_k != 0;
+        for (uint32_t k = 0; k < top_k; k++) {
+            touka_pack_moe_hdr mh{};
+            const touka_status_t bst = buf_check(expert_ptrs[k], 0, sizeof(mh));
+            if (bst != TOUKA_OK) {
+                return bst;
+            }
+            if (cudaMemcpy(&mh, buf_payload(expert_ptrs[k]), sizeof(mh),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return cuda_err("moe hdr D2H", cudaGetLastError());
+            }
+            if (mh.magic != TOUKA_PACK_MOE_MAGIC || mh.version != TOUKA_PACK_MOE_VERSION ||
+                mh.H != hidden_size || mh.I != intermediate_size) {
+                all_i8 = false;
+                break;
+            }
+        }
         const float *h_ptrs[64];
         for (uint32_t k = 0; k < top_k && k < 64u; k++) {
             h_ptrs[k] = reinterpret_cast<const float *>(buf_payload(expert_ptrs[k]));
@@ -1909,13 +2020,21 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
             return cuda_err("moe ptrs H2D", cudaGetLastError());
         }
         const dim3 grid(gx, top_k);
-        k_moe_gateup_batched<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
-            d_hidden, g_moe_ptrs_dev, g_moe_act, hidden_size, intermediate_size);
         const unsigned gxd = (hidden_size + rows_per_block - 1u) / rows_per_block;
-        k_moe_down_batched<<<dim3(gxd, top_k), warps_per_block * 32u, 0,
-                             g_streams[stream_id]>>>(
-            g_moe_act, g_moe_ptrs_dev, g_moe_scratch, top_k, hidden_size,
-            intermediate_size);
+        if (all_i8) {
+            k_moe_gateup_i8<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
+                d_hidden, g_moe_ptrs_dev, g_moe_act, hidden_size, intermediate_size);
+            k_moe_down_i8<<<dim3(gxd, top_k), warps_per_block * 32u, 0, g_streams[stream_id]>>>(
+                g_moe_act, g_moe_ptrs_dev, g_moe_scratch, top_k, hidden_size,
+                intermediate_size);
+        } else {
+            k_moe_gateup_batched<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
+                d_hidden, g_moe_ptrs_dev, g_moe_act, hidden_size, intermediate_size);
+            k_moe_down_batched<<<dim3(gxd, top_k), warps_per_block * 32u, 0,
+                                 g_streams[stream_id]>>>(
+                g_moe_act, g_moe_ptrs_dev, g_moe_scratch, top_k, hidden_size,
+                intermediate_size);
+        }
     }
     k_moe_reduce_fp32<<<1, 256, 0, g_streams[stream_id]>>>(
         reinterpret_cast<float *>(buf_payload(hidden)), g_moe_scratch, g_wts_dev, top_k,
