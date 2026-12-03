@@ -912,32 +912,46 @@ __global__ void k_attn_fa_tile(float *scratch, const float *q, const float *K,
 // lane owns 4 state columns in registers; k/v/q rows are coalesced reads.
 // The state lives in a persistent device buffer (fp32; 8 heads x 128 x 128 x 4B
 // = 512 KiB per layer, 10 MiB for all 20 layers).
+// State resident in shared memory: the global-memory version spent ~259 us per
+// token on uncoalesced strided access to the 128x128 state, ~8000x the ALU
+// cost. One block per kv head: 8 blocks at KV=8. The whole block cooperates on
+// the rank-1 update and the three readouts; the state persists in global memory
+// between calls (copy in/out per token is 128 KiB per head, still far cheaper
+// than the strided traffic it replaces).
+//
+// Update phase: S[r][c] = S[r][c]*decay + k[c]*v[r]. Thread (r,c) owns one
+// element, so the update is fully parallel across the block (256 threads =
+// two D-rows at a time, 64 iterations). Readout phase: each warp reduces over r.
 __global__ void k_lin_attn_decode(float *out, const float *q, const float *k,
                                   const float *v, float *state, unsigned KV,
                                   unsigned D, unsigned Hq3, float decay) {
-    const unsigned kvh = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    extern __shared__ float smem[]; // [D][D] state tile for this kv head
+    const unsigned kvh = blockIdx.x;
     const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
     if (kvh >= KV) {
         return;
     }
-    const unsigned per_lane = D >> 5; // 4 columns per lane at D=128
+    const unsigned per_lane = D >> 5;
     float *st = state + static_cast<size_t>(kvh) * D * D;
     const float *kh = k + static_cast<size_t>(kvh) * D;
     const float *vh = v + static_cast<size_t>(kvh) * D;
 
-    // S = S * decay + k (v)^T  — lane owns columns [lane, lane+32, lane+64, lane+96]
-    // (matches the CPU oracle exactly: k is NOT pre-scaled by decay)
-    for (unsigned i = 0; i < per_lane; ++i) {
-        const unsigned col = lane + i * 32u;
-        const float kv = kh[col];
-        for (unsigned r = 0; r < D; ++r) {
-            st[static_cast<size_t>(r) * D + col] = st[static_cast<size_t>(r) * D + col] * decay +
-                                                   kv * vh[r];
-        }
+    // load state: coalesced rows, all 256 threads
+    for (unsigned idx = threadIdx.x; idx < D * D; idx += blockDim.x) {
+        smem[idx] = st[idx];
     }
-    __syncwarp();
+    __syncthreads();
 
-    // out head h (3 q heads share kvh): o = S q  — each lane computes 4 outputs
+    // rank-1 update: element (r, c) lives at smem[r*D + c]
+    for (unsigned idx = threadIdx.x; idx < D * D; idx += blockDim.x) {
+        const unsigned r = idx / D;
+        const unsigned c = idx - r * D;
+        smem[idx] = smem[idx] * decay + kh[c] * vh[r];
+    }
+    __syncthreads();
+
+    // readout for the 3 query heads sharing this kv head: o[c] = sum_r S[r][c] q[r]
     for (unsigned j = 0; j < 3u; ++j) {
         const unsigned h = kvh * 3u + j;
         if (h >= Hq3) {
@@ -945,14 +959,21 @@ __global__ void k_lin_attn_decode(float *out, const float *q, const float *k,
         }
         const float *qh = q + static_cast<size_t>(h) * D;
         float *oh = out + static_cast<size_t>(h) * D;
+        // each lane owns 4 output columns (c = lane + i*32)
         for (unsigned i = 0; i < per_lane; ++i) {
-            const unsigned col = lane + i * 32u;
+            const unsigned c = lane + i * 32u;
             float acc = 0.0f;
             for (unsigned r = 0; r < D; ++r) {
-                acc += st[static_cast<size_t>(r) * D + col] * qh[r];
+                acc += smem[static_cast<size_t>(r) * D + c] * qh[r];
             }
-            oh[col] = acc;
+            oh[c] = acc;
         }
+    }
+    __syncthreads();
+
+    // write state back: coalesced
+    for (unsigned idx = threadIdx.x; idx < D * D; idx += blockDim.x) {
+        st[idx] = smem[idx];
     }
 }
 
@@ -2276,8 +2297,34 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_lin_attn_dev(
         return -1;
     }
     const uint32_t hq3 = KV * 3u;
-    k_lin_attn_decode<<<(KV + 7u) / 8u, 256, 0, g_streams[0]>>>(dOut, dQ, dK, dV, dState,
-                                                                 KV, D, hq3, decay);
+    const size_t smem_bytes = (size_t)D * D * sizeof(float);
+    // 64 KiB state tile: raise the per-function dynamic-smem cap (sm_75 opt-in)
+    static int lin_smem_cap = -1;
+    if (lin_smem_cap < 0) {
+        int dev = 0;
+        (void)cudaGetDevice(&dev);
+        int cap = 0;
+        const cudaError_t qe =
+            cudaDeviceGetAttribute(&cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        if (qe != cudaSuccess) {
+            return (int)qe;
+        }
+        if (cap > 1024) {
+            cap -= 1024;
+        }
+        const cudaError_t ae = cudaFuncSetAttribute(
+            reinterpret_cast<const void *>(k_lin_attn_decode),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
+        if (ae != cudaSuccess) {
+            return (int)ae;
+        }
+        lin_smem_cap = cap;
+    }
+    if (smem_bytes > (size_t)lin_smem_cap) {
+        return -2; // state tile does not fit; D too large for this path
+    }
+    k_lin_attn_decode<<<KV, 256, smem_bytes, g_streams[0]>>>(dOut, dQ, dK, dV, dState,
+                                                             KV, D, hq3, decay);
     return (int)cudaGetLastError();
 }
 
