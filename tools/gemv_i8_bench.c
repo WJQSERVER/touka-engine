@@ -2,6 +2,7 @@
 // GEMV bench: int8 dp4a via the plugin (mirrors llama.cpp's decode path).
 // Compare against the fp32 ladder numbers (touka ladder <plugin> gemv).
 // Usage: touka-gemv-bench <plugin.so> [M] [K] [iters]
+#define _POSIX_C_SOURCE 200809L // clock_gettime(CLOCK_MONOTONIC)
 #include "touka/tensor_ops.h"
 
 #include <dlfcn.h>
@@ -30,10 +31,12 @@ static int8_t rnd4(void) {
     rng ^= rng << 17;
     return (int8_t)(((rng >> 32) & 0xF) - 8);
 }
-static float now_s(void) {
+// Monotonic double seconds: float + Unix epoch seconds loses all sub-second
+// resolution (ULP at 1.7e9 is 128s), which previously produced "0.0 us/inf".
+static double now_s(void) {
     struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (float)ts.tv_sec + (float)ts.tv_nsec * 1e-9f;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 int main(int argc, char **argv) {
@@ -103,16 +106,24 @@ int main(int argc, char **argv) {
     }
 
     for (uint32_t i = 0; i < 3; i++) {  // warmup
-        gemv_i8(dA8, dX8p, pO8, M, K);
+        const int rc = gemv_i8(dA8, dX8p, pO8, M, K);
+        if (rc != 0) {
+            fprintf(stderr, "gemv_i8 launch failed: rc=%d %s\n", rc, ops->last_error());
+            return 2;
+        }
     }
     ops->sync_stream(0);
 
-    const float t0 = now_s();
+    const double t0 = now_s();
     for (uint32_t i = 0; i < iters; i++) {
-        gemv_i8(dA8, dX8p, pO8, M, K);
+        const int rc = gemv_i8(dA8, dX8p, pO8, M, K);
+        if (rc != 0) {
+            fprintf(stderr, "gemv_i8 launch failed at iter %u: rc=%d\n", i, rc);
+            return 2;
+        }
     }
     ops->sync_stream(0);
-    const float t1 = now_s();
+    const double t1 = now_s();
     const double per = (double)(t1 - t0) / iters;
     const double bw = (double)(bytes_w8 + K) / per / 1e9;
     printf("INT8 dp4a gemv  M=%u K=%u: %8.1f us  %6.1f GB/s\n", M, K, per * 1e6, bw);
