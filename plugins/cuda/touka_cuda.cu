@@ -759,6 +759,139 @@ __global__ void k_attn_merge(float *out, const float *scratch, unsigned KV, unsi
     }
 }
 
+// ---- K8V4 quantized attention (charter prerequisite for 128K) ------------------
+// Capacity math: fp32 K/V at 128K with 8 kv heads / D=128 over 32 layers needs
+// 32.0 GiB, which cannot fit a 16 GB T4 (weights already take ~9.5 GB). K8V4
+// stores K as int8 and V as packed int4, i.e. 1.5 bytes/element/layer instead of
+// 4 -> 6.0 GiB total, which does fit. Quantization is per-head symmetric with
+// one fp32 scale per (kv head, block of tokens) pair.
+//
+// Layout (DRAFT v2, docs/model-format.md §5.2):
+//   k_pool  : [kv][pages][P][D]  int8
+//   v_pool  : [kv][pages][P][D/2] uint8 (two int4 nibbles/element, low first)
+//   scales  : [kv][pages][2]     fp32 (k_scale, v_scale)
+//   block_table: [kv][pages]     int32 logical -> physical
+// V is dequantized in the epilogue rather than on the PV path: the accumulate
+// stays fp32 and the nibble unpack costs one shift+mask per element.
+__global__ void k_attn_k8v4_partial(float *scratch, const float *q, const signed char *kp,
+                                    const unsigned char *vp, const float *pagescale,
+                                    const int32_t *block_table, unsigned KV, unsigned D,
+                                    unsigned P, unsigned max_pages, unsigned start, unsigned S,
+                                    unsigned chunk, unsigned stride) {
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warps = blockDim.x >> 5;
+    const unsigned per_lane = D >> 5;
+    const unsigned half_d = D >> 1;
+    const float scale = rsqrtf(static_cast<float>(D));
+    const unsigned begin = start + blockIdx.y * chunk;
+    const unsigned end = begin + chunk < S ? begin + chunk : S;
+
+    for (unsigned kvh = warp; kvh < KV; kvh += warps) {
+        float acc[3][8];
+        float m[3];
+        float l[3];
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            m[j] = -INFINITY;
+            l[j] = 0.0f;
+            for (unsigned i = 0; i < per_lane; ++i) {
+                acc[j][i] = 0.0f;
+            }
+        }
+        float qr[3][8];
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            for (unsigned i = 0; i < per_lane; ++i) {
+                qr[j][i] = q[(size_t)(kvh * 3u + j) * D + lane + i * 32u];
+            }
+        }
+        unsigned cur_pg = ~0u;
+        const signed char *cur_kp = nullptr;
+        const unsigned char *cur_vp = nullptr;
+        float kscale = 1.0f;
+        float vscale = 1.0f;
+        for (unsigned t = begin; t < end; ++t) {
+            const unsigned pg = t / P;
+            const unsigned off = t - pg * P;
+            if (pg != cur_pg) {
+                cur_pg = pg;
+                const int32_t phys = block_table[static_cast<size_t>(kvh) * max_pages + pg];
+                if (phys < 0) {
+                    cur_kp = nullptr;
+                } else {
+                    const size_t koff = (static_cast<size_t>(kvh) * max_pages +
+                                         static_cast<size_t>(phys)) * P * D;
+                    cur_kp = kp + koff;
+                    cur_vp = vp + koff / 2u;
+                    const float *ps = pagescale + (static_cast<size_t>(kvh) * max_pages +
+                                                    static_cast<size_t>(phys)) * 2u;
+                    kscale = ps[0];
+                    vscale = ps[1];
+                }
+            }
+            if (cur_kp == nullptr) {
+                continue;
+            }
+            const signed char *kt = cur_kp + static_cast<size_t>(off) * D;
+            const unsigned char *vt = cur_vp + static_cast<size_t>(off) * half_d;
+            float local[3];
+            local[0] = 0.0f;
+            local[1] = 0.0f;
+            local[2] = 0.0f;
+            // QK^T on int8 keys: dequantize by kscale in the score epilogue so
+            // the inner loop stays a plain integer->float FMA.
+            for (unsigned i = 0; i < per_lane; ++i) {
+                const unsigned d = lane + i * 32u;
+                const float kv = static_cast<float>(__ldcs(kt + d));
+                local[0] += qr[0][i] * kv;
+                local[1] += qr[1][i] * kv;
+                local[2] += qr[2][i] * kv;
+            }
+            #pragma unroll
+            for (unsigned o = 16; o > 0; o >>= 1) {
+                local[0] += __shfl_xor_sync(0xffffffffu, local[0], (int)o, 32);
+                local[1] += __shfl_xor_sync(0xffffffffu, local[1], (int)o, 32);
+                local[2] += __shfl_xor_sync(0xffffffffu, local[2], (int)o, 32);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 3u; ++j) {
+                float sc = local[j] * scale * kscale;
+                if (sc > m[j]) {
+                    const float r = __expf(m[j] - sc);
+                    l[j] *= r;
+                    for (unsigned i = 0; i < per_lane; ++i) {
+                        acc[j][i] *= r;
+                    }
+                    m[j] = sc;
+                }
+                const float pr = __expf(sc - m[j]);
+                l[j] += pr;
+                for (unsigned i = 0; i < per_lane; ++i) {
+                    // nibble unpack: element d lives in byte d/2, low nibble first
+                    const unsigned d = lane + i * 32u;
+                    const unsigned b = __ldcs(vt + (d >> 1));
+                    const int nib = (d & 1u) ? (int)(b >> 4) : (int)(b & 0x0Fu);
+                    // 4-bit two's complement in [-8, 7]
+                    const float vv = static_cast<float>(nib >= 8 ? nib - 16 : nib);
+                    acc[j][i] += pr * vv;
+                }
+            }
+        }
+        // one dequant for the whole V accumulation instead of per-token
+        #pragma unroll
+        for (unsigned j = 0; j < 3u; ++j) {
+            float *dst = scratch + ((static_cast<size_t>(blockIdx.y) * (KV * 3u) +
+                                     (kvh * 3u + j)) * stride);
+            dst[0] = m[j];
+            dst[1] = l[j];
+            for (unsigned i = 0; i < per_lane; ++i) {
+                dst[2u + lane + i * 32u] = acc[j][i] * vscale;
+            }
+        }
+    }
+}
+
 // ---- fp32 fused-MoE kernels: router softmax (single thread) + one block per
 // active expert with a single worker thread performing the oracle-serial
 // FFN (act[] lives in dynamic shared memory). Weighted accumulation into a
@@ -1799,6 +1932,42 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_paged_dev(
     k_attn_paged_partial<<<grid, 256, 0, g_streams[0]>>>(
         g_attn_scratch[0], dQ, dKPages, dVPages, dBlockTable, KV, D, P, pages, start, S, chunk,
         static_cast<unsigned>(stride));
+    k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
+        dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
+    return (int)cudaGetLastError();
+}
+
+// Standalone K8V4 paged attention (device pointers — validation/bench path).
+// k_pool: [KV][pages][P][D] int8; v_pool: [KV][pages][P][D/2] packed int4;
+// page_scale: [KV][pages][2] fp32 (k,v); block_table: [KV][pages] int32.
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_attn_k8v4_dev(
+    const float *dQ, const signed char *dK8, const unsigned char *dV4, const float *dPageScale,
+    const int32_t *dBlockTable, float *dOut, uint32_t KV, uint32_t D, uint32_t S, uint32_t P,
+    uint32_t pages, uint32_t start) {
+    if (dQ == nullptr || dK8 == nullptr || dV4 == nullptr || dPageScale == nullptr ||
+        dBlockTable == nullptr || dOut == nullptr || KV == 0 || D == 0 || S == 0 || P == 0 ||
+        pages == 0 || start >= S || (D % 64u) != 0u || D > 256u) {
+        return -1;
+    }
+    const size_t need_pages = ((size_t)S + P - 1u) / P;
+    if (need_pages > pages) {
+        return -2;
+    }
+    const uint32_t hq = KV * 3u;
+    const uint32_t splits = attn_split_count(S - start);
+    const size_t stride = (size_t)D + 2u;
+    size_t need = 0;
+    if (touka_mul_ovf((size_t)splits * hq, stride, &need)) {
+        return -4;
+    }
+    const touka_status_t sst = attn_ensure_scratch(0u, need);
+    if (sst != TOUKA_OK) {
+        return (int)sst;
+    }
+    const uint32_t chunk = ((S - start) + splits - 1u) / splits;
+    k_attn_k8v4_partial<<<dim3(1u, splits), 256, 0, g_streams[0]>>>(
+        g_attn_scratch[0], dQ, dK8, dV4, dPageScale, dBlockTable, KV, D, P, pages, start, S,
+        chunk, static_cast<unsigned>(stride));
     k_attn_merge<<<(hq + 7u) / 8u, 256, 0, g_streams[0]>>>(
         dOut, g_attn_scratch[0], KV, D, splits, static_cast<unsigned>(stride));
     return (int)cudaGetLastError();

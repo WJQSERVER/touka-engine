@@ -112,7 +112,7 @@ def main() -> int:
     sh(f"build/src/touka backends {plugin}")
 
     # 5b) INT8 IMMA GEMM correctness (int8 x int8 -> int32 accumulate)
-    sh("cmake --build build-cuda --target touka_imma_test touka_gemv_i8_bench touka_qkv_bench touka_gemm_bench touka_pack_test --parallel")
+    sh("cmake --build build-cuda --target touka_imma_test touka_gemv_i8_bench touka_qkv_bench touka_gemm_bench touka_pack_test touka_k8v4_test --parallel")
     for dims in ("128 32 1024", "100 20 100", "512 16 4096"):
         sh(f"build-cuda/touka_imma_test {plugin} {dims}")
     sh(f"build-cuda/touka_gemv_i8_bench {plugin} 4096 4096 200")
@@ -124,6 +124,8 @@ def main() -> int:
     # 5e) packed int8 weights: vtable int8 dispatch (IMMA prefill + DP4A decode)
     sh(f"build-cuda/touka_pack_test {plugin} 512 16 4096")
     sh(f"build-cuda/touka_pack_test {plugin} 1024 64 4096")
+    # 5f) K8V4 quantized paged attention (charter 128K prerequisite)
+    sh(f"build-cuda/touka_k8v4_test {plugin} 4096 8 128 16 5")
 
     # 6) A3 ladder: CUDA gemv vs CPU REFERENCE oracle + baseline benchmark
     # 6) A3 ladder: every backend kernel vs the CPU REFERENCE oracle — CUDA (nvcc)
