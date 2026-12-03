@@ -32,6 +32,8 @@ LLVM_URL = (
     f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/"
     f"LLVM-{LLVM_VERSION}-Linux-X64.tar.xz"
 )
+REPO_URL = "https://github.com/WJQSERVER/touka-engine"
+REPO_DIR = "touka-engine"
 
 
 def sh(cmd: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -46,6 +48,11 @@ def sh(cmd: str, check: bool = True) -> subprocess.CompletedProcess:
 def main() -> int:
     print(f"== touka-engine T4 validation =="
           f" python={platform.python_version()} machine={platform.machine()}")
+
+    # 0) `colab run` uploads only this script — clone the repo and chdir.
+    if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        sh(f"git clone --depth 1 {REPO_URL} {REPO_DIR}")
+    os.chdir(REPO_DIR)
 
     # 1) environment sanity
     sh("nvidia-smi")
