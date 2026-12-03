@@ -171,16 +171,23 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    fprintf(stderr, "[stage] calling prefill_gemm_idot (want_i8=%d)\n", want_i8);
     for (uint32_t i = 0; i < 2; i++) { // warmup
-        (void)ops->prefill_gemm_idot(bo, bw, bx, M, N, K, 0);
+        const touka_status_t wst = ops->prefill_gemm_idot(bo, bw, bx, M, N, K, 0);
+        if (wst != TOUKA_OK) {
+            fprintf(stderr, "prefill_gemm_idot warmup failed: %s\n", ops->last_error());
+            return 2;
+        }
     }
+    fprintf(stderr, "[stage] sync\n");
     (void)ops->sync_stream(0);
+    fprintf(stderr, "[stage] timed loop\n");
 
     const double t0 = now_s();
     for (uint32_t i = 0; i < iters; i++) {
         const touka_status_t st = ops->prefill_gemm_idot(bo, bw, bx, M, N, K, 0);
         if (st != TOUKA_OK) {
-            fprintf(stderr, "prefill_gemm_idot failed: %s\n", ops->last_error());
+            fprintf(stderr, "prefill_gemm_idot iter %u failed: %s\n", i, ops->last_error());
             return 2;
         }
     }
@@ -228,7 +235,9 @@ int main(int argc, char **argv) {
 
     free(packed);
     ops->buf_free(bw_i8);
-    ops->pinned_free(pw);
+    if (pw != nullptr) {
+        ops->pinned_free(pw);
+    }
     ops->pinned_free(px);
     ops->buf_free(bw);
     ops->buf_free(bx);
