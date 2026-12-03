@@ -54,11 +54,19 @@ query head 共享读取（消除 3× 冗余流量）。
   由上层调度器（Phase 3 pager）调用，避免频繁 bump ABI。
 - **scratch 生命周期**：split-K 的 partial 缓冲由插件按需 `cudaMalloc`，**按 stream 分槽**
   （`g_attn_scratch[stream]`），多 stream 并发调用不会互相覆盖；`shutdown` 时释放。
+- **split-K 粒度**：由 `multiProcessorCount` 决定（每 SM 至少一个 split、单片不少于 32 token、
+  上限 512 片）。此前固定 512 token/片，slide（span=1024）只切出 2 个 block，40 SM 里 38 个空闲。
+- **访存提示**：K/V 用 `__ldcs` 流式加载（只读一遍，优先从 L2 淘汰），保护 T4 仅 4 MB 的 L2；
+  q 的三个 query head 切片在 token 循环外提到寄存器。
 - **正确性基线**：CPU REFERENCE oracle（`attn_k8v4_gqa3`）为唯一判定标准；
   分页路径的 oracle 镜像同一 online-softmax 代数（逻辑 token 升序）。
 
 ## 4. 下一步（按收益/风险排序）
 
+0. **已完成（Tier 0，不依赖新格式）**：split-K 粒度按 SM 数自适应；attention 的 q 提寄存器、
+   block table 按页查表、`__ldcs` 流式 K/V；MoE 改为 warp-per-row 全卡并行（原为 1 block/专家）；
+   删除 fp16 模拟累加的 int8 路径（改走 native IMMA int32，数学无条件精确）；
+   新增真实几何 prefill GEMM bench（`touka_gemm_bench`）。
 1. **Q/K/V 分块 tiling（真正的 FA 内核）**：按 tile 载入 K/V 到 SRAM，循环内做 QKᵀ→softmax→PV，
    消除对 global 内存的重复依赖；fp16 HMMA 路径可复用已验证的 `wmma` 片段。
    当前分页路径的 3 个 query head 会重复读同一份 K/V 页，shared-memory tile 可直接省掉这 3× 流量
