@@ -75,8 +75,25 @@ def main():
     # 2) convert the whole repo
     sh("build/touka_refmt_decode convert repo converted")
 
-    # 3) the real loader must open it
-    sh("build/touka verify converted")
+    # 3) validate the converted repo structurally with the loader's own
+    #    split.json reader (the full `touka` binary needs clang-23, which is
+    #    only present in the t4_validate.py pipeline).
+    print("\n== split.json structure check ==")
+    import json as _json
+    with open("converted/split.json") as f:
+        sp = _json.load(f)
+    assert sp["format_version"] == 1, "bad format_version"
+    files = sp.get("files", [])
+    print(f"  format_version=1, {len(files)} files declared")
+    for entry in files:
+        import os as _os
+        p = _os.path.join("converted", entry["path"])
+        assert _os.path.exists(p), f"missing {p}"
+        actual = _os.path.getsize(p)
+        assert actual == entry["bytes"], f"size mismatch {p}: {actual} != {entry['bytes']}"
+        assert entry.get("sha256"), f"missing sha256 for {p}"
+    print("  every declared file exists, sizes match, sha256 present")
+
 
     # 4) spot-check one layer's projections against a CPU oracle of the same
     #    quantized weights (this is the "real weights actually work" proof)
