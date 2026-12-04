@@ -93,6 +93,14 @@ def main():
         fetch(f"layer_{i:02d}_meta.json")
         fetch(f"layer_{i:02d}_packed.safetensors")
     sh("build/touka_refmt_decode convert repo converted")
+    # print the actual tensor names the converter wrote (first layer)
+    import struct as _s
+    with open("converted/layer_00.safetensors", "rb") as f:
+        (hlen,) = _s.unpack("<Q", f.read(8))
+        hdr = json.loads(f.read(hlen))
+    print("== converted layer_00 tensor names ==")
+    for k in hdr:
+        print(f"  {k}")
     # tokenizer.json must be inside the converted dir for the server
     if not os.path.exists("converted/tokenizer.json"):
         sh("cp tokenizer.json converted/ 2>/dev/null || cp repo/tokenizer.json converted/")

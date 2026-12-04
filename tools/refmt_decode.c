@@ -532,6 +532,8 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
         }
         snprintf(outs[nouts].name, sizeof(outs[nouts].name), "layer_%02u_%s",
                  layer_idx, L->tensor);
+        fprintf(stderr, "refmt: out tensor[%u] name=%s m=%u n=%u\n", nouts,
+                outs[nouts].name, outs[nouts].m, outs[nouts].n);
         outs[nouts].data = buf;
         outs[nouts].bytes = total;
         outs[nouts].m = L->m;
