@@ -210,16 +210,25 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     uint32_t loaded_proj = 0;
     for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
         for (uint32_t pi = 0; pi < 4u; pi++) {
-            // per-layer names carry the layer index (layer_XX_<stem>), so each
-            // layer gets its own weights (the converter emits them this way).
-            char name[192];
-            // converter emits layer_XX_lin_<stem> (the "lin_" infix comes from
-            // the official safetensors keys: lin_self_attn_q_proj_linear)
-            snprintf(name, sizeof(name), "layer_%02u_lin_%s", l, kProj[pi]);
-            touka_buf_t b = load_tensor(fw->ops, repo, name);
+            // try every naming variant the converter has ever emitted, in
+            // order of preference (defensive: the exact name depends on the
+            // converter version that produced the repo)
+            const char *stem = kProj[pi];
+            char cands[3][192];
+            snprintf(cands[0], sizeof(cands[0]), "layer_%02u_lin_%s", l, stem);
+            snprintf(cands[1], sizeof(cands[1]), "layer_%02u_%s", l, stem);
+            snprintf(cands[2], sizeof(cands[2]), "layer_%02u_%s", l, stem);
+            touka_buf_t b = nullptr;
+            for (int ci = 0; ci < 3 && b == nullptr; ci++) {
+                b = load_tensor(fw->ops, repo, cands[ci]);
+            }
             if (b != nullptr) {
                 *dst[l][pi] = b;
                 loaded_proj++;
+            } else if (l == 0) {
+                TOUKA_LOGW("forward: no tensor for %s (tried %u name variants, "
+                           "repo has %zu tensors)", stem, 3u,
+                           touka_repo_tensor_count(repo));
             }
         }
     }
