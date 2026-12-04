@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "touka/backend_loader.h"
+#include "touka/pal.h"
+
+// Handle of the most recently loaded compute plugin (kept for the process
+// lifetime; the loader never dlcloses a live vtable). Used by
+// touka_backend_symbol() to reach plugin-private exports without an ABI bump.
+static void *g_plugin_handle = nullptr;
 #include "touka/log.h"
 #include "touka/pal.h"
 #include <string.h>
@@ -27,6 +33,7 @@ touka_status_t touka_backend_load(const char *path, const touka_tensor_ops_t **o
     touka_plugin_entry_fn entry = nullptr;
     memcpy(&entry, &sym, sizeof(entry));
     const touka_tensor_ops_t *ops = entry();
+    g_plugin_handle = handle; // keep for touka_backend_symbol()
     if (!touka_tensor_ops_valid(ops)) {
         TOUKA_LOGE("plugin %s returned an invalid vtable (abi=%u)", path,
                    ops != nullptr ? (unsigned)ops->abi_version : 0u);
@@ -43,6 +50,13 @@ const char *touka_backend_cuda_driver_name(void) {
 #else
     return "libcuda.so.1";
 #endif
+}
+
+touka_status_t touka_backend_symbol(const char *name, void **out_sym) {
+    if (name == nullptr || out_sym == nullptr) {
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    return touka_pal_dlsym(g_plugin_handle, name, out_sym);
 }
 
 touka_status_t touka_backend_probe_nvidia(bool *out_available) {

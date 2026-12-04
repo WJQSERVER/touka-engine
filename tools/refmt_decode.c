@@ -759,7 +759,8 @@ int main(int argc, char **argv) {
         // silently replace the generated file (which is what happened).
         const char *aux[] = {"luts.safetensors", "routers_effort0.safetensors",
                              "embed_int8.bin", "head_packed.safetensors",
-                             "l18_memory_ram.safetensors", "l18_memory_flash.bin", nullptr};
+                             "l18_memory_ram.safetensors", "l18_memory_flash.bin",
+                             "tokenizer.json", "tokenizer_config.json", nullptr};
         for (int i = 0; aux[i] != nullptr; i++) {
             char src[512], dst[512];
             snprintf(src, sizeof(src), "%s/%s", repo, aux[i]);

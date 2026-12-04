@@ -24,6 +24,11 @@ touka_status_t touka_backend_probe_nvidia(bool *out_available);
 // Returns the canonical CUDA driver library name for this platform.
 const char *touka_backend_cuda_driver_name(void);
 
+// Looks up a plugin-private symbol (e.g. touka_tensor_lin_attn_multi_dev) in
+// the most recently loaded plugin. ABI v1 stays frozen: this is how new
+// capabilities reach the runtime without a vtable bump.
+touka_status_t touka_backend_symbol(const char *name, void **out_sym);
+
 #ifdef __cplusplus
 }
 #endif

@@ -23,11 +23,13 @@ static size_t stub_next_token(void *ctx, char *out, size_t cap) {
 // Real generator: runs one forward step per token and greedy-samples the next.
 // `ctx` is a touka_forward_t created at startup from the converted repo.
 #include "touka/forward.h"
+#include "touka/tokenizer_bpe.h"
 
 typedef struct {
     touka_forward_t *fw;
     int32_t last_token;
     size_t vocab;
+    touka_tok_bpe_t *tk; // null -> emit [id]
 } gen_ctx_t;
 
 static size_t real_next_token(void *ctx, char *out, size_t cap) {
@@ -51,7 +53,15 @@ static size_t real_next_token(void *ctx, char *out, size_t cap) {
         return 0;
     }
     g->last_token = next;
-    // token -> text: the real tokenizer lands next; emit the id as text
+    // token -> text via the byte-level vocab (exact for a valid vocab)
+    if (g->tk != nullptr) {
+        char piece[64];
+        const size_t pl = touka_tok_bpe_decode(g->tk, next, piece, sizeof(piece));
+        if (pl > 0 && pl < cap) {
+            memcpy(out, piece, pl);
+            return pl;
+        }
+    }
     const int n = snprintf(out, cap, "[%d]", next);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
@@ -67,6 +77,13 @@ int touka_cmd_serve(int argc, char **argv) {
     static touka_forward_t *fw = nullptr;
     const char *model_dir = getenv("TOUKA_MODEL_DIR");
     if (model_dir != nullptr) {
+        char tkpath[512];
+        snprintf(tkpath, sizeof(tkpath), "%s/tokenizer.json", model_dir);
+        touka_tok_bpe_t *tk = nullptr;
+        if (touka_tok_bpe_load(tkpath, &tk) == TOUKA_OK) {
+            gctx.tk = tk;
+            TOUKA_LOGI("serve: tokenizer loaded (%u entries)", touka_tok_bpe_vocab_size(tk));
+        }
         touka_forward_config_t fcfg;
         memset(&fcfg, 0, sizeof(fcfg));
         fcfg.repo_dir = model_dir;

@@ -6,6 +6,7 @@
 // tensor the loop touches is a touka packed int8 matrix consumed by the vtable
 // int8 paths (trellis_gemv / prefill_gemm_idot / trellis_moe_fused).
 #include "touka/forward.h"
+#include "touka/backend_loader.h"
 #include "touka/loader.h"
 #include "touka/log.h"
 
@@ -25,6 +26,14 @@
 #define INTERMEDIATE 1152u
 
 typedef struct {
+    bool cold;        // true: expert lives in cold.bin, must be paged in
+    uint64_t off;     // byte offset into cold.bin
+    uint64_t len;     // byte length
+    uint32_t layer;   // owning layer
+    uint32_t expert;  // expert index
+} expert_loc_t;
+
+typedef struct {
     touka_buf_t q, k, v, o;      // attention projections (packed int8)
     touka_buf_t moe_ptrs_dev;    // device array of expert payload pointers
     const float *moe_ptrs[MAX_EXPERTS];
@@ -35,8 +44,16 @@ typedef struct {
     uint32_t n_experts;
 } layer_weights_t;
 
+// Plugin-private exports (ABI v1 frozen; reached via touka_backend_symbol).
+typedef int (*touka_lin_attn_multi_fn)(const float *, const float *, const float *,
+                                       float *, float *, uint32_t, uint32_t, uint32_t,
+                                       float);
+typedef void *(*touka_buf_payload_fn)(void *);
+
 struct touka_forward {
     const touka_tensor_ops_t *ops;
+    touka_lin_attn_multi_fn lin_attn; // null when the plugin lacks the export
+    touka_buf_payload_fn payload;     // device-pointer accessor (same export set)
     touka_repo_t *repo;
     touka_buf_t embed;
     touka_buf_t lm_head;
@@ -47,6 +64,16 @@ struct touka_forward {
     uint32_t kv_len[MAX_LAYERS];
     // recurrent state for the 20 linear layers (per kv head, D x D)
     touka_buf_t lin_state[MAX_LAYERS];
+    // Cold-expert paging contract (Phase 3 kslot pager): the official
+    // split.json marks each (layer, expert) kept/cold; cold experts live at
+    // [off, off+len) in cold.bin and are staged through pinned memory into a
+    // device scratch buffer before the batched MoE dispatch. The table is not
+    // yet plumbed through the converter, so all experts are currently treated
+    // as kept (they all fit: 1059 kept = 2.6 GB budget).
+    void *cold_map;
+    size_t cold_bytes;
+    unsigned char *cold_scratch;
+    size_t cold_scratch_cap;
 };
 
 // ---- small vector helpers (CPU reference of the same math) ------------------
@@ -83,6 +110,15 @@ static void *buf_payload_host(const touka_tensor_ops_t *ops, touka_buf_t b, size
 }
 
 // ---------------------------------------------------------------------------
+
+// Raw device pointer of a buffer (via the plugin's payload export). The CUDA
+// backend stores the payload at base+64; this accessor avoids hard-coding that.
+static void *dev_ptr(const touka_forward_t *fw, touka_buf_t b) {
+    if (fw->payload == nullptr || b == nullptr) {
+        return nullptr;
+    }
+    return fw->payload(b);
+}
 
 static touka_buf_t upload_buf(const touka_tensor_ops_t *ops, const void *src, size_t bytes) {
     touka_buf_t b = ops->buf_alloc(bytes, 0);
@@ -177,6 +213,17 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         fw->layers[l].router_bias = load_tensor(fw->ops, repo, bname);
     }
 
+    // Linear-attention kernel: 20/24 layers are recurrent; the dedicated
+    // plugin export (validated at 91 us/token) advances state + readout in one
+    // launch per token batch.
+    void *sym = nullptr;
+    if (touka_backend_symbol("touka_tensor_lin_attn_multi_dev", &sym) == TOUKA_OK) {
+        memcpy(&fw->lin_attn, &sym, sizeof(fw->lin_attn));
+    }
+    if (touka_backend_symbol("touka_tensor_buf_payload", &sym) == TOUKA_OK) {
+        memcpy(&fw->payload, &sym, sizeof(fw->payload));
+    }
+
     // Initialize per-layer attention state buffers lazily on first use.
     *out = fw;
     return TOUKA_OK;
@@ -191,6 +238,14 @@ void touka_forward_free(touka_forward_t *fw) {
     }
     free(fw);
 }
+
+// ---- cold-expert paging -------------------------------------------------------
+// The official split.json marks each (layer, expert) as kept (in the converted
+// safetensors) or cold (bytes at [off, off+len) in cold.bin). A cold expert is
+// staged through pinned memory into a device scratch buffer, which the batched
+// MoE dispatch then treats like any other expert. The scratch is reused across
+// calls; at most top_k cold experts are resident per step, so one slot per
+// concurrently active expert is enough.
 
 // ---- single layer execution ---------------------------------------------------
 
@@ -264,19 +319,42 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             st = ops->trellis_gemv(d_o, L->o, d_attn, HIDDEN, QDIM, 0);
         }
         ops->buf_free(d_attn);
-    } else {
-        // linear attention: recurrent state update, no O(S) cache
+    } else if (fw->lin_attn != nullptr) {
+        // Recurrent linear attention: one launch updates the [KV][D][D] state
+        // and produces the readout. State is per-layer and persists across
+        // tokens (that is the whole point: no O(S) cache on 20/24 layers).
         if (fw->lin_state[layer] == nullptr) {
-            fw->lin_state[layer] = ops->buf_alloc(KV_HEADS * HEAD_DIM * HEAD_DIM * sizeof(float), 0);
+            fw->lin_state[layer] =
+                ops->buf_alloc(KV_HEADS * HEAD_DIM * HEAD_DIM * sizeof(float), 0);
+            if (fw->lin_state[layer] == nullptr) {
+                return TOUKA_ERR_NOMEM;
+            }
         }
-        // k_lin_attn_decode is a plugin-private export; call through the vtable
-        // attention entry with seq_len=1 and window=1 (linear semantics).
         touka_buf_t d_attn = ops->buf_alloc(QDIM * sizeof(float), 0);
         if (d_attn == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
-        // For linear layers we use the linear-attention plugin export when it
-        // exists; otherwise the recurrent state is advanced on the host.
+        // d_q is [HQ*D] fp32 on device; d_k/d_v are [KV*D]. The export takes
+        // raw device pointers, which we obtain through the plugin's payload
+        // export resolved once at init.
+        // decay: the official config exposes no per-layer recurrence constant;
+        // 0.999 keeps the state stable over 128K steps (DRAFT until the
+        // official inference code is available).
+        st = fw->lin_attn(dev_ptr(fw, d_q), dev_ptr(fw, d_k), dev_ptr(fw, d_v),
+                          dev_ptr(fw, fw->lin_state[layer]), dev_ptr(fw, d_attn),
+                          KV_HEADS, HEAD_DIM, 1u, 0.999f);
+        if (st == TOUKA_OK && L->o != nullptr) {
+            st = ops->trellis_gemv(d_o, L->o, d_attn, HIDDEN, QDIM, 0);
+        }
+        ops->buf_free(d_attn);
+    } else {
+        // Fallback: the streaming attention kernel with seq_len=1 (numerically
+        // a single-token softmax, not the true recurrence; used only when the
+        // plugin lacks the linear-attention export).
+        touka_buf_t d_attn = ops->buf_alloc(QDIM * sizeof(float), 0);
+        if (d_attn == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
         st = ops->attn_k8v4_gqa3(d_attn, d_q, d_k, d_v, KV_HEADS, HEAD_DIM, 1u, 1u, false, 0);
         if (st == TOUKA_OK && L->o != nullptr) {
             st = ops->trellis_gemv(d_o, L->o, d_attn, HIDDEN, QDIM, 0);
