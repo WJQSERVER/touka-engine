@@ -544,9 +544,14 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
     uint64_t off = 0;
     for (uint32_t i = 0; i < nouts; i++) {
         if (i > 0) hdr[hl++] = ',';
+        // safetensors requires prod(shape)*dtype_size == data length, but the
+        // touka packed buffer is [64B hdr][m*n codes][m scales] — longer than
+        // m*n. Declaring it as a flat 1-D U8 array of the full byte count keeps
+        // the loader's consistency check satisfied, and the runtime consumes
+        // the whole range as one packed buffer anyway.
         hl += (size_t)sprintf(hdr + hl,
-                              "\"%s\":{\"dtype\":\"U8\",\"shape\":[%u,%u],\"data_offsets\":[%llu,%llu]}",
-                              outs[i].name, outs[i].m, outs[i].n,
+                              "\"%s\":{\"dtype\":\"U8\",\"shape\":[%llu],\"data_offsets\":[%llu,%llu]}",
+                              outs[i].name, (unsigned long long)outs[i].bytes,
                               (unsigned long long)off,
                               (unsigned long long)(off + outs[i].bytes));
         off += outs[i].bytes;
