@@ -59,9 +59,20 @@ def http_post(port, path, body, timeout=60):
         return r.read().decode()
 
 
+LLVM_URL = ("https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.0/"
+            "LLVM-23.1.0-Linux-X64.tar.xz")
+
+
 def main():
     # ---- build (full engine with clang-23) ----
     sh("apt-get update -qq && apt-get install -y -qq ninja-build", check=False)
+    if not os.path.isdir("/tmp/llvm23"):
+        sh(f"wget -q {LLVM_URL} -O /tmp/llvm.tar.xz")
+        sh("mkdir -p /tmp/llvm23")
+        sh("tar -xJf /tmp/llvm.tar.xz -C /tmp/llvm23 --strip-components=1")
+        sh("rm -f /tmp/llvm.tar.xz")
+    os.environ["PATH"] = "/tmp/llvm23/bin:" + os.environ.get("PATH", "")
+    sh("clang-23 --version")
     if not os.path.isdir(os.path.join("touka-engine", ".git")):
         sh("git clone --depth 1 https://github.com/WJQSERVER/touka-engine")
     else:
