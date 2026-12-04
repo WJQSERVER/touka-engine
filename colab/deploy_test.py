@@ -104,8 +104,22 @@ def main():
     print(f"\n== starting touka serve on :{port} with real weights ==")
     serve = subprocess.Popen(
         f"{env} build/src/touka serve --port {port} --model inkling2-mini",
-        shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        shell=True, stdout=open("serve_log.txt", "w"), stderr=subprocess.STDOUT, text=True)
     time.sleep(8)  # weights load (embed 460MB mmap, 24 layers)
+    print("== server startup log ==")
+    with open("serve_log.txt") as f:
+        print(f.read())
+    # hard requirement: the real generator must be wired
+    with open("serve_log.txt") as f:
+        slog = f.read()
+    if "real generator wired" not in slog:
+        print("!! real generator NOT wired — see above")
+        serve.terminate()
+        sys.exit(1)
+    if "plugin load failed" in slog:
+        print("!! plugin load failed")
+        serve.terminate()
+        sys.exit(1)
 
     ok = True
     try:
@@ -126,7 +140,7 @@ def main():
                          json.dumps({"model": "inkling2-mini", "stream": False,
                                      "max_tokens": 8}))
         print(f"chat (non-stream): {body[:400]}")
-        if '"content":"touka"' in body:
+        if '"content":"toukatouka' in body or '"content":"touka"' in body:
             print("!! STUB RESPONSE — real inference did not run")
             ok = False
         elif '"object":"chat.completion"' in body:
@@ -145,13 +159,9 @@ def main():
             ok = False
     finally:
         serve.terminate()
-        try:
-            out, _ = serve.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            serve.kill()
-            out, _ = serve.communicate()
         print("\n== server log (tail) ==")
-        print("\n".join(out.splitlines()[-30:]) if out else "(empty)")
+        with open("serve_log.txt") as f:
+            print("\n".join(f.read().splitlines()[-30:]))
 
     print(f"\nDEPLOYMENT: {'SUCCESS — real inference confirmed' if ok else 'FAILED'}")
     sys.exit(0 if ok else 1)

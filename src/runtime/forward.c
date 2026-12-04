@@ -210,7 +210,9 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
             // per-layer names carry the layer index (layer_XX_<stem>), so each
             // layer gets its own weights (the converter emits them this way).
             char name[192];
-            snprintf(name, sizeof(name), "layer_%02u_%s", l, kProj[pi]);
+            // converter emits layer_XX_lin_<stem> (the "lin_" infix comes from
+            // the official safetensors keys: lin_self_attn_q_proj_linear)
+            snprintf(name, sizeof(name), "layer_%02u_lin_%s", l, kProj[pi]);
             touka_buf_t b = load_tensor(fw->ops, repo, name);
             if (b != nullptr) {
                 *dst[l][pi] = b;
