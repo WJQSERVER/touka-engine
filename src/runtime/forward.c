@@ -28,6 +28,8 @@ typedef struct {
     touka_buf_t q, k, v, o;      // attention projections (packed int8)
     touka_buf_t moe_ptrs_dev;    // device array of expert payload pointers
     const float *moe_ptrs[MAX_EXPERTS];
+    touka_buf_t router_w;        // [n_experts x HIDDEN] F16 (official router)
+    touka_buf_t router_bias;     // [n_experts] F32
     uint32_t ids[MAX_EXPERTS];
     uint32_t top_k;
     uint32_t n_experts;
@@ -155,6 +157,26 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         (void)L;
     }
 
+    // MoE experts: the converted repo carries one packed int8 buffer per
+    // expert per layer. The loader exposes them; we stage their device
+    // pointers for the batched MoE dispatch (top_k slots).
+    for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+        layer_weights_t *L = &fw->layers[l];
+        L->top_k = cfg->top_k;
+        L->n_experts = cfg->n_experts;
+    }
+
+    // Routers: the official routers_effort0.safetensors carries one
+    // [n_experts x HIDDEN] F16 gate weight + [n_experts] F32 bias per layer.
+    // The loader exposes them as model.layers.N.mlp.gate.weight / _bias.
+    for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+        char wname[96], bname[96];
+        snprintf(wname, sizeof(wname), "model.layers.%u.mlp.gate.weight", l);
+        snprintf(bname, sizeof(bname), "model.layers.%u.mlp.gate.e_score_correction_bias", l);
+        fw->layers[l].router_w = load_tensor(fw->ops, repo, wname);
+        fw->layers[l].router_bias = load_tensor(fw->ops, repo, bname);
+    }
+
     // Initialize per-layer attention state buffers lazily on first use.
     *out = fw;
     return TOUKA_OK;
@@ -266,6 +288,59 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     }
 
     // 4) MoE: top-8 routing over 128 experts (packed int8)
+    if (L->router_w != nullptr) {
+        // Official router: logits[e] = sum_c router_w[e][c] * hidden[c] + bias[e]
+        // computed on the host (128 x 2304 FMA is negligible vs the experts).
+        void *pin = ops->pinned_alloc(hbytes);
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        const float *h = (const float *)pin;
+        float rlogits[MAX_EXPERTS];
+        // router_w is F16 on device; copy to host once at init would be better,
+        // but per-call D2H of 128x2304x2B = 590 KB is still cheap vs the experts.
+        const size_t rw_bytes = (size_t)L->n_experts * HIDDEN * 2u;
+        void *rw_host = ops->pinned_alloc(rw_bytes);
+        const size_t rb_bytes = (size_t)L->n_experts * 4u;
+        void *rb_host = ops->pinned_alloc(rb_bytes);
+        if (rw_host == nullptr || rb_host == nullptr) {
+            ops->pinned_free(pin);
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(rw_host, L->router_w, 0, rw_bytes, 0);
+        (void)ops->d2h_async(rb_host, L->router_bias, 0, rb_bytes, 0);
+        (void)ops->sync_stream(0);
+        const _Float16 *rw = (const _Float16 *)rw_host;
+        const float *rb = (const float *)rb_host;
+        for (uint32_t e = 0; e < L->n_experts; e++) {
+            float acc = rb[e];
+            for (uint32_t c = 0; c < HIDDEN; c++) {
+                acc += (float)rw[(size_t)e * HIDDEN + c] * h[c];
+            }
+            rlogits[e] = acc;
+        }
+        ops->pinned_free(rw_host);
+        ops->pinned_free(rb_host);
+        // top-8 selection (host; the plugin takes ids/pointers from host memory)
+        for (uint32_t k = 0; k < L->top_k; k++) {
+            uint32_t best = 0;
+            float bv = -INFINITY;
+            for (uint32_t e = 0; e < L->n_experts; e++) {
+                bool used = false;
+                for (uint32_t kk = 0; kk < k; kk++) {
+                    if (L->ids[kk] == e) used = true;
+                }
+                if (!used && rlogits[e] > bv) {
+                    bv = rlogits[e];
+                    best = e;
+                }
+            }
+            L->ids[k] = best;
+        }
+        ops->pinned_free(pin);
+    }
     if (L->moe_ptrs_dev != nullptr) {
         touka_buf_t d_logits = ops->buf_alloc(L->n_experts * sizeof(float), 0);
         touka_buf_t d_moe = ops->buf_alloc(hbytes, 0);
