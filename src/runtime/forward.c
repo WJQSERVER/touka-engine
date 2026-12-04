@@ -148,10 +148,16 @@ static touka_buf_t load_tensor(const touka_tensor_ops_t *ops, touka_repo_t *repo
     }
     const touka_repo_file_t *f = touka_repo_file_at(repo, t->file_index);
     if (f == nullptr || f->map_addr == nullptr) {
+        TOUKA_LOGW("load_tensor: %s found but file %u unmapped", name, t->file_index);
         return nullptr;
     }
     const unsigned char *src = (const unsigned char *)f->map_addr + t->data_begin;
-    return upload_buf(ops, src, t->data_end - t->data_begin);
+    touka_buf_t b = upload_buf(ops, src, t->data_end - t->data_begin);
+    if (b == nullptr) {
+        TOUKA_LOGW("load_tensor: %s upload failed (%llu bytes): %s", name,
+                   (unsigned long long)(t->data_end - t->data_begin), ops->last_error());
+    }
+    return b;
 }
 
 touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forward_t **out) {

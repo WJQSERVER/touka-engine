@@ -430,6 +430,9 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
                 memcpy(L->tensor, tmp, tl + 1);
             }
             json_uint_at(ent, "m", &v); L->m = (uint32_t)v;
+#ifdef REFMT_DEBUG
+            fprintf(stderr, "refmt: ent=%s -> m=%u n=%u\n", ent, L->m, L->n);
+#endif
             json_uint_at(ent, "n", &v); L->n = (uint32_t)v;
             json_uint_at(ent, "k", &v); L->k = (uint32_t)v;
             json_uint_at(ent, "K", &v); L->K = (uint32_t)v;
