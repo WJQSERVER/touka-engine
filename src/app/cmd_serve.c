@@ -4,6 +4,7 @@
 // The generation callback is a stub until the weight path is wired end-to-end;
 // everything else (routing, framing, streaming protocol) is the real thing.
 #include "touka/log.h"
+#include "touka/status.h"
 #include <stdlib.h>
 #include "touka/sse_server.h"
 
@@ -108,7 +109,9 @@ int touka_cmd_serve(int argc, char **argv) {
         fcfg.core_start = 6;
         fcfg.core_end = 18;
         fcfg.core_passes = 3;
-        if (touka_forward_init(&fcfg, &fw) == TOUKA_OK) {
+        const touka_status_t fst = touka_forward_init(&fcfg, &fw);
+        TOUKA_LOGI("serve: forward_init -> %s", touka_status_str(fst));
+        if (fst == TOUKA_OK) {
             gctx.fw = fw;
             gctx.vocab = 200058;
             gctx.last_token = 1;

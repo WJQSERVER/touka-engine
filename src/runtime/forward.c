@@ -161,12 +161,15 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     touka_repo_t *repo = nullptr;
     touka_status_t st = touka_repo_open(cfg->repo_dir, &repo);
     if (st != TOUKA_OK) {
+        TOUKA_LOGE("forward: repo_open(%s) failed: %s", cfg->repo_dir,
+                   touka_status_str(st));
         return st;
     }
 
     touka_forward_t *fw = calloc(1, sizeof(*fw));
     if (fw == nullptr) {
         touka_repo_close(repo);
+        TOUKA_LOGE("forward: oom");
         return TOUKA_ERR_NOMEM;
     }
     fw->ops = cfg->backend;
@@ -231,6 +234,8 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         L->top_k = cfg->top_k;
         L->n_experts = cfg->n_experts;
     }
+
+    TOUKA_LOGI("forward: init continuing (projections=%u)", loaded_proj);
 
     // Routers: the official routers_effort0.safetensors carries one
     // [n_experts x HIDDEN] F16 gate weight + [n_experts] F32 bias per layer.
