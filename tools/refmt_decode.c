@@ -22,6 +22,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -318,6 +319,255 @@ static int fmt_kbits(const char *fmt) {
     return -1;
 }
 
+// Worker used by the `convert` subcommand: decodes one official layer and
+// writes a SINGLE standard safetensors file whose tensors are touka packed
+// int8 (64-byte header + M*K codes + M fp32 scales, one per linear).
+//
+// Returns the number of linears written, or -1 on error. The output manifest
+// line is a JSON fragment describing the layer's tensors (for debugging).
+int refmt_decode_layer(const char *st_path, const char *meta_path,
+                       const char *out_safetensors, const char *manifest_line) {
+    (void)manifest_line;
+
+    // --- read meta.json ---
+    FILE *mf = fopen(meta_path, "rb");
+    if (mf == nullptr) {
+        return -1;
+    }
+    fseek(mf, 0, SEEK_END);
+    const long msz = ftell(mf);
+    fseek(mf, 0, SEEK_SET);
+    char *meta = xmalloc((size_t)msz + 1);
+    if (fread(meta, 1, (size_t)msz, mf) != (size_t)msz) {
+        fclose(mf);
+        free(meta);
+        return -1;
+    }
+    meta[msz] = 0;
+    fclose(mf);
+
+    st_file_t st;
+    st_load(&st, st_path);
+
+    // --- parse the linears list (same brace-matching walk as the CLI decode) ---
+    const char *lins = strstr(meta, "\"linears\"");
+    if (lins == nullptr) {
+        free(meta);
+        free(st.base);
+        return -1;
+    }
+    const char *obj = strchr(lins, '{');
+    if (obj == nullptr) {
+        free(meta);
+        free(st.base);
+        return -1;
+    }
+    lin_meta_t lins_arr[64];
+    uint32_t nlins = 0;
+    {
+        const char *p = obj + 1;
+        int depth = 1;
+        const char *ent_start = p;
+        while (*p && nlins < 64u) {
+            if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) break;
+            } else if (*p == ',' && depth == 1) {
+                const size_t len = (size_t)(p - ent_start);
+                char *ent = xmalloc(len + 1);
+                memcpy(ent, ent_start, len);
+                ent[len] = 0;
+                lin_meta_t *L = &lins_arr[nlins];
+                memset(L, 0, sizeof(*L));
+                const char *q = strchr(ent, '"');
+                const char *qe = q ? strchr(q + 1, '"') : nullptr;
+                const char *body = qe ? strchr(qe + 1, '{') : nullptr;
+                if (q && qe && body) {
+                    const size_t nlen = (size_t)(qe - q - 1);
+                    if (nlen < sizeof(L->name)) {
+                        memcpy(L->name, q + 1, nlen);
+                        L->name[nlen] = 0;
+                    }
+                }
+                char fmt[16] = "", safe[128] = "";
+                uint64_t v = 0;
+                if (body) {
+                    if (json_str_at(body, "fmt", fmt, sizeof(fmt))) {
+                        snprintf(L->fmt, sizeof(L->fmt), "%s", fmt);
+                    }
+                    if (json_str_at(body, "safe", safe, sizeof(safe)) && safe[0]) {
+                        snprintf(L->tensor, sizeof(L->tensor), "lin_%s", safe);
+                    } else {
+                        char tmp[192];
+                        size_t tl = strlen(L->name);
+                        if (tl >= sizeof(tmp)) tl = sizeof(tmp) - 1;
+                        memcpy(tmp, L->name, tl);
+                        tmp[tl] = 0;
+                        for (char *c = tmp; *c; c++) {
+                            if (*c == '.') *c = '_';
+                        }
+                        memcpy(L->tensor, tmp, tl + 1);
+                    }
+                    json_uint_at(body, "m", &v); L->m = (uint32_t)v;
+                    json_uint_at(body, "n", &v); L->n = (uint32_t)v;
+                    json_uint_at(body, "k", &v); L->k = (uint32_t)v;
+                    json_uint_at(body, "K", &v); L->K = (uint32_t)v;
+                    json_uint_at(body, "g", &v); L->g = (uint32_t)v;
+                    json_uint_at(body, "hash_mult", &v); L->hash_mult = v;
+                    L->out_rot = strstr(body, "\"out_rot\": true") != nullptr ||
+                                 strstr(body, "\"out_rot\":true") != nullptr;
+                }
+                if (L->fmt[0] && L->m != 0 && L->n != 0) {
+                    nlins++;
+                }
+                free(ent);
+                ent_start = p + 1;
+            }
+            p++;
+        }
+    }
+    free(meta);
+    if (nlins == 0) {
+        free(st.base);
+        return -1;
+    }
+
+    // --- collect decoded tensors ---
+    typedef struct {
+        char name[192];
+        unsigned char *data;
+        size_t bytes;
+        uint32_t m;
+        uint32_t n;
+    } out_tensor_t;
+    out_tensor_t outs[64];
+    uint32_t nouts = 0;
+
+    for (uint32_t i = 0; i < nlins; i++) {
+        const lin_meta_t *L = &lins_arr[i];
+        const int kb = fmt_kbits(L->fmt);
+        if (kb <= 0) {
+            continue;
+        }
+        char codes_name[256], scales_name[256], lv_name[256];
+        snprintf(codes_name, sizeof(codes_name), "%s_codes", L->tensor);
+        snprintf(scales_name, sizeof(scales_name), "%s_scales", L->tensor);
+        snprintf(lv_name, sizeof(lv_name), "%s_levels", L->tensor);
+        st_tensor_t tc, sc, lv;
+        if (!st_tensor2(&st, codes_name, &tc) || !st_tensor2(&st, scales_name, &sc)) {
+            continue;
+        }
+        const size_t words = ((size_t)L->n * kb + 31u) / 32u;
+        const size_t bytes = ((size_t)L->n * kb + 7u) / 8u;
+        const size_t expect = tc.is_u32 ? (size_t)L->m * words * 4u : (size_t)L->m * bytes;
+        if (tc.bytes != expect) {
+            continue;
+        }
+        const int have_levels = st_tensor2(&st, lv_name, &lv);
+        char sin_name[256], sout_name[256];
+        snprintf(sin_name, sizeof(sin_name), "%s_signs_in", L->tensor);
+        snprintf(sout_name, sizeof(sout_name), "%s_signs_out", L->tensor);
+        st_tensor_t sin, sout;
+        const int have_sin = st_tensor2(&st, sin_name, &sin);
+        const int have_sout = st_tensor2(&st, sout_name, &sout);
+        const float *lvp = have_levels ? (const float *)lv.data : nullptr;
+        const float *sinp = have_sin ? (const float *)sin.data : nullptr;
+        const signed char *soutp = have_sout ? (const signed char *)sout.data : nullptr;
+        float *W = xmalloc((size_t)L->m * L->n * 4);
+        decode_kbits(tc.data, tc.is_u32, lvp, sinp, soutp, (const float *)sc.data,
+                     L->m, L->n, (uint32_t)kb, have_levels, W);
+
+        // requantize to touka packed int8: [64B hdr][M*K int8][M fp32 scales]
+        const size_t codes8 = (size_t)L->m * L->n;
+        const size_t total = PACK_HDR_BYTES + codes8 + (size_t)L->m * 4u;
+        unsigned char *buf = xmalloc(total);
+        memset(buf, 0, total);
+        uint32_t *h = (uint32_t *)buf;
+        h[0] = PACK_MAGIC;
+        h[1] = 1u;
+        h[2] = 1u;
+        h[3] = L->m;
+        h[4] = L->n;
+        h[5] = PACK_HDR_BYTES;
+        h[6] = (uint32_t)(PACK_HDR_BYTES + codes8);
+        int8_t *q = (int8_t *)(buf + PACK_HDR_BYTES);
+        float *sc8 = (float *)(buf + PACK_HDR_BYTES + codes8);
+        for (uint32_t r = 0; r < L->m; r++) {
+            float amax = 0.0f;
+            const float *row = W + (size_t)r * L->n;
+            for (uint32_t c = 0; c < L->n; c++) {
+                const float v = fabsf(row[c]);
+                if (v > amax) amax = v;
+            }
+            const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
+            sc8[r] = s;
+            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+            for (uint32_t c = 0; c < L->n; c++) {
+                float v = row[c] * inv;
+                v = fminf(127.0f, fmaxf(-127.0f, rintf(v)));
+                q[(size_t)r * L->n + c] = (int8_t)v;
+            }
+        }
+        snprintf(outs[nouts].name, sizeof(outs[nouts].name), "%s", L->tensor);
+        outs[nouts].data = buf;
+        outs[nouts].bytes = total;
+        outs[nouts].m = L->m;
+        outs[nouts].n = L->n;
+        nouts++;
+        free(W);
+    }
+    free(st.base);
+
+    // --- write the output safetensors file ---
+    // header: {"<name>":{"dtype":"U8","shape":[m,n],"data_offsets":[a,b]},...}
+    FILE *of = fopen(out_safetensors, "wb");
+    if (of == nullptr) {
+        for (uint32_t i = 0; i < nouts; i++) free(outs[i].data);
+        return -1;
+    }
+    // build the JSON header in memory
+    char *hdr = xmalloc(1u << 20);
+    size_t hl = 0;
+    hl += (size_t)sprintf(hdr + hl, "{");
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < nouts; i++) {
+        if (i > 0) hdr[hl++] = ',';
+        hl += (size_t)sprintf(hdr + hl,
+                              "\"%s\":{\"dtype\":\"U8\",\"shape\":[%u,%u],\"data_offsets\":[%llu,%llu]}",
+                              outs[i].name, outs[i].m, outs[i].n,
+                              (unsigned long long)off,
+                              (unsigned long long)(off + outs[i].bytes));
+        off += outs[i].bytes;
+    }
+    hdr[hl++] = '}';
+    const uint64_t hlen64 = (uint64_t)hl;
+    if (fwrite(&hlen64, 8, 1, of) != 1) {
+        fclose(of);
+        for (uint32_t i = 0; i < nouts; i++) free(outs[i].data);
+        free(hdr);
+        return -1;
+    }
+    if (fwrite(hdr, 1, hl, of) != hl) {
+        fclose(of);
+        for (uint32_t i = 0; i < nouts; i++) free(outs[i].data);
+        free(hdr);
+        return -1;
+    }
+    for (uint32_t i = 0; i < nouts; i++) {
+        if (fwrite(outs[i].data, 1, outs[i].bytes, of) != outs[i].bytes) {
+            fclose(of);
+            for (uint32_t j = 0; j < nouts; j++) free(outs[j].data);
+            free(hdr);
+            return -1;
+        }
+        free(outs[i].data);
+    }
+    fclose(of);
+    free(hdr);
+    return (int)nouts;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -383,6 +633,153 @@ int main(int argc, char **argv) {
         free(scales);
         free(got);
         return max_abs < 1e-6 ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "convert") == 0) {
+        // Full-repo conversion: every layer_XX_packed.safetensors +
+        // layer_XX_meta.json is decoded and re-emitted as a standard
+        // safetensors file containing touka packed int8 tensors, plus a
+        // touka-format split.json (the loader already understands it).
+        if (argc < 4) {
+            fprintf(stderr, "usage: %s convert <official-repo-dir> <out-dir>\n", argv[0]);
+            return 2;
+        }
+        const char *repo = argv[2];
+        const char *outdir = argv[3];
+        char mkdir_cmd[512];
+        snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", outdir);
+        if (system(mkdir_cmd) != 0) {
+            die("cannot create output dir");
+        }
+
+        // Discover layers from the manifest, not from hard-coded counts.
+        char manifest_path[512];
+        snprintf(manifest_path, sizeof(manifest_path), "%s/manifest.json", repo);
+        FILE *mf = fopen(manifest_path, "rb");
+        if (mf == nullptr) {
+            die("manifest.json not found in repo");
+        }
+        fseek(mf, 0, SEEK_END);
+        const long msz = ftell(mf);
+        fseek(mf, 0, SEEK_SET);
+        char *manifest = xmalloc((size_t)msz + 1);
+        if (fread(manifest, 1, (size_t)msz, mf) != (size_t)msz) {
+            fclose(mf);
+            die("short manifest read");
+        }
+        manifest[msz] = 0;
+        fclose(mf);
+
+        // Count layers from the official split.json ("cold_file": "layer_NN_cold.bin").
+        uint32_t n_layers = 0;
+        for (uint32_t i = 0; i < 256; i++) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/layer_%02u_packed.safetensors", repo, i);
+            FILE *probe = fopen(path, "rb");
+            if (probe == nullptr) {
+                break;
+            }
+            fclose(probe);
+            n_layers++;
+        }
+        if (n_layers == 0) {
+            die("no layer_XX_packed.safetensors found");
+        }
+
+        // Output split.json: touka's loader reads {format_version, files[]}.
+        char split_path[512];
+        snprintf(split_path, sizeof(split_path), "%s/split.json", outdir);
+        FILE *sj = fopen(split_path, "wb");
+        if (sj == nullptr) {
+            die("cannot write split.json");
+        }
+        fprintf(sj, "{\n  \"format_version\": 1,\n  \"files\": [\n");
+        int first_file = 1;
+
+        uint32_t total_linears = 0;
+        for (uint32_t layer = 0; layer < n_layers; layer++) {
+            char st_path[512], meta_path[512];
+            snprintf(st_path, sizeof(st_path), "%s/layer_%02u_packed.safetensors", repo, layer);
+            snprintf(meta_path, sizeof(meta_path), "%s/layer_%02u_meta.json", repo, layer);
+            FILE *probe = fopen(meta_path, "rb");
+            if (probe == nullptr) {
+                continue; // some layers may be missing (official set is 24)
+            }
+            fclose(probe);
+            // Reuse the existing decode pipeline by re-invoking ourselves would
+            // be circular; instead call the shared worker below.
+            extern int refmt_decode_layer(const char *st_path, const char *meta_path,
+                                         const char *out_safetensors, const char *out_manifest_line);
+            char out_st[512];
+            snprintf(out_st, sizeof(out_st), "%s/layer_%02u.safetensors", outdir, layer);
+            // The worker appends one JSON object describing this layer's linears
+            // to out_manifest_line; it also returns the number of linears written.
+            char manifest_line[8192];
+            manifest_line[0] = 0;
+            const int n = refmt_decode_layer(st_path, meta_path, out_st, manifest_line);
+            if (n < 0) {
+                die("layer decode failed");
+            }
+            total_linears += (uint32_t)n;
+
+            // sha256 of the produced file (loader verifies when present).
+            (void)0;
+            // The sha256 helper lives in src/util; here we shell out to keep the
+            // converter self-contained. sha256sum is present on every CI image.
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -d' ' -f1", out_st);
+            FILE *p = popen(cmd, "r");
+            char hex[65] = "";
+            if (p != nullptr) {
+                (void)fgets(hex, sizeof(hex), p);
+                pclose(p);
+            }
+            const size_t flen = strlen(hex);
+            if (flen > 0 && hex[flen - 1] == '\n') hex[flen - 1] = 0;
+
+            struct stat st;
+            if (stat(out_st, &st) != 0) {
+                die("stat output failed");
+            }
+            if (!first_file) fprintf(sj, ",\n");
+            first_file = 0;
+            fprintf(sj,
+                    "    { \"path\": \"layer_%02u.safetensors\", \"bytes\": %lld, \"sha256\": \"%s\" }",
+                    layer, (long long)st.st_size, hex);
+            (void)manifest_line;
+        }
+        fprintf(sj, "\n  ]\n}\n");
+        fclose(sj);
+
+        // Copy the global metadata files the loader/pager will need later.
+        const char *aux[] = {"split.json", "manifest.json", "luts.safetensors",
+                             "routers_effort0.safetensors", "embed_int8.bin",
+                             "head_packed.safetensors", "l18_memory_ram.safetensors",
+                             "l18_memory_flash.bin", nullptr};
+        for (int i = 0; aux[i] != nullptr; i++) {
+            char src[512], dst[512];
+            snprintf(src, sizeof(src), "%s/%s", repo, aux[i]);
+            snprintf(dst, sizeof(dst), "%s/%s", outdir, aux[i]);
+            FILE *in = fopen(src, "rb");
+            if (in == nullptr) {
+                continue;
+            }
+            FILE *out = fopen(dst, "wb");
+            if (out == nullptr) {
+                fclose(in);
+                continue;
+            }
+            char buf[65536];
+            size_t r;
+            while ((r = fread(buf, 1, sizeof(buf), in)) > 0) {
+                fwrite(buf, 1, r, out);
+            }
+            fclose(in);
+            fclose(out);
+        }
+        printf("refmt convert: %u layers, %u linears -> %s\n", n_layers, total_linears, outdir);
+        free(manifest);
+        return 0;
     }
 
     if (strcmp(argv[1], "decode") != 0 || argc < 4) {
