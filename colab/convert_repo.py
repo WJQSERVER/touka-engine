@@ -55,9 +55,11 @@ def main():
     os.chdir("touka-engine")
 
     sh("apt-get update -qq && apt-get install -y -qq ninja-build", check=False)
-    sh("cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_BUILD_TYPE=Release "
-       "-DTOUKA_WERROR=ON", check=False)
-    sh("cmake --build build --target touka touka_refmt_decode --parallel")
+    # The converter is a plain host C tool: no clang-23 required, use the
+    # system gcc. The full engine still builds with clang-23 in t4_validate.py.
+    sh("cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_PLUGIN_ONLY=ON "
+       "-DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler")
+    sh("cmake --build build --target touka_refmt_decode --parallel")
 
     # 1) fetch the official metadata first (small files), then the packed layers
     for name in ("manifest.json", "split.json", "luts.safetensors",
