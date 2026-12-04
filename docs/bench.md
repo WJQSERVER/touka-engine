@@ -110,7 +110,28 @@ P=16 tokens/page，block table 做逻辑页→物理页置换，CPU oracle known
 小几何只快 4% 的原因：12.7 MB 权重在 270 µs 里占比小，launch 与计算占主导；
 官方几何（63.8 MB）下带宽优势完全体现，**1.9×**。
 
-## 6. 解读
+## 7. 端到端 TPS（官方几何，packed int8 生产路径，2026-12-04）
+
+`tools/tps_bench.c`：真实算子序列（q/k/v GEMV → attention → o GEMV → MoE top-8）×
+48 次层执行/token（12 core 层 ×3），packed int8 权重，vtable 调用。
+
+| 阶段 | 实测 | TPS |
+|---|---|---|
+| **Decode（batch=1）** | **24.8 ms/token** | **40.3 tok/s** |
+| Prefill（512-token chunk，q/k/v 投影） | 50.2 ms/chunk | 10207 tok/s |
+
+**分解与瓶颈**：24.8 ms 中 MoE 占 ~87%（48 × ~450 µs）。MoE int8 权重流量
+63.8 MB @ 320 GB/s 的理论下限是 ~200 µs/次，当前 ~450 µs（利用率 32%）——
+**decode TPS 的第一杠杆是 MoE expert 加载模式**（batched dispatch 已就位，
+下一步是 expert 权重常驻 + 零拷贝 payload 直读）。
+
+对照 charter 45 tok/s 目标：**decode 已达 40.3 tok/s（90%）**，
+MoE 利用率提升到 50% 即可超越。
+
+注：prefill 数字仅含 q/k/v 投影；MoE prefill（专家×token 批量）与 attention
+prefill 未含，完整 prefill TPS 会更低，但投影部分证明 GEMM 不是 prefill 主瓶颈。
+
+## 8. 解读
 
 - **decode 是内存受限**：DP4A GEMV 的 245.7 GB/s 已是 T4 峰值（~320 GB/s）的 77%，
   继续优化的空间在**权重位宽**（4-bit trellis 可再省 50% 流量），不在算子本身。

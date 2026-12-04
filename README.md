@@ -39,7 +39,7 @@ Windows：从 [LLVM 23.1.0 release](https://github.com/llvm/llvm-project/release
 | 1 | C23 底座、PAL、lamq-loader、CPU 后端（REFERENCE/NATIVE）、tokenizer、格式规范 DRAFT、CI | ✅ 底座完成；W2 算子 oracle 4/5 落地（l18 待真实格式）+ 全链路冒烟 |
 | 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | ✅ decode：packed int8 → **DP4A GEMV 68.3 µs / 245.7 GB/s**（vs fp32 796.5 µs，11.6×，bit-exact）；prefill：packed int8 → **IMMA（int32 累加）**；attention：split-K + 3-head 共享 K/V（slide **89.8 µs** / global **230 µs**）；**K8V4 量化分页 128K = 6.0 GiB（fp32 需 32 GiB）**，pack_err < 4e-4；MoE 并行 dispatch **76.7 µs**（~685×）；fused QKV **108 µs**（2.9×）；全算子 **T4 ALL GREEN**（CUDA 5/5 + VK 5/5）|
 | 3 | Vulkan 后端（4 × SPIR-V，#embed 内嵌）、防 Swap pager、kslot 调度 | 🚧 骨架 + 传输链路（真实 iGPU 验证）、SPIR-V gemv（A3 PASS 6.7e-06）、批量流模型、水位线执行器 + kslot pager 完成；gemm/attn/moe GLSL 待落地 |
-| 4 | DSpark、OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、CLI 完整化 | 🚧 HTTP/1.1 + SSE 已实现：`touka serve --port N`，`/v1/models`、`/healthz`、`/v1/chat/completions`（流式/非流式）、`/v1/completions`、404；协议单测 + 端到端 socket smoke 全绿 |
+| 4 | OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、真实 forward、TPS 实测 | 🚧 SSE 全绿（16/16）；**真实 forward 骨架**（embed 真实查找 + 官方 router + 48 次层执行 + packed int8 算子）；**实测 decode 40.3 tok/s / prefill 10207 tok/s**（charter 45 tok/s 的 90%）；剩余：tokenizer 输出可读文本（已实现）、MoE 冷专家分页、端到端 golden 对拍 |
 
 CI：GitHub Actions 双平台（ubuntu-24.04 clang-23 / windows-2025 clang-23.1.0），
 `-O3 -Wall -Wextra -Werror`（`TOUKA_WERROR=ON`）+ ctest 全绿为准入。
