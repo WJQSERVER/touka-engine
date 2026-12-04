@@ -103,7 +103,7 @@ def main():
     port = 18080
     print(f"\n== starting touka serve on :{port} with real weights ==")
     serve = subprocess.Popen(
-        f"{env} build/touka serve --port {port} --model inkling2-mini",
+        f"{env} build/src/touka serve --port {port} --model inkling2-mini",
         shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(8)  # weights load (embed 460MB mmap, 24 layers)
 
