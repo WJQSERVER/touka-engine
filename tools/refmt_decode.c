@@ -754,10 +754,12 @@ int main(int argc, char **argv) {
         fclose(sj);
 
         // Copy the global metadata files the loader/pager will need later.
-        const char *aux[] = {"split.json", "manifest.json", "luts.safetensors",
-                             "routers_effort0.safetensors", "embed_int8.bin",
-                             "head_packed.safetensors", "l18_memory_ram.safetensors",
-                             "l18_memory_flash.bin", nullptr};
+        // Copy auxiliary files EXCEPT split.json/manifest.json: the converter
+        // writes its own split.json, and copying the official one over it would
+        // silently replace the generated file (which is what happened).
+        const char *aux[] = {"luts.safetensors", "routers_effort0.safetensors",
+                             "embed_int8.bin", "head_packed.safetensors",
+                             "l18_memory_ram.safetensors", "l18_memory_flash.bin", nullptr};
         for (int i = 0; aux[i] != nullptr; i++) {
             char src[512], dst[512];
             snprintf(src, sizeof(src), "%s/%s", repo, aux[i]);

@@ -2053,7 +2053,67 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
         return st;
     }
     const size_t w_buf_bytes = buf_size(w_packed);
-    // ---- packed int8 weights: IMMA on tensor cores (T1-1) -------------------
+    // Split-N variant: one 16-column output tile per block instead of 64, so the
+// grid has 4x more blocks for the same geometry (N=512: 32 vs 8). Each block
+// runs one wmma fragment wide, which fits sm_75's 8 warps per block naturally.
+__global__ void k_gemm_imma_int8_n16(const signed char *A, const signed char *B, float *out,
+                                     unsigned M, unsigned N, unsigned K,
+                                     const float *scale_a) {
+    constexpr int BM = 64;
+    constexpr int BK = 32;
+    __shared__ alignas(32) signed char sA[BK][BM + 16];
+    __shared__ alignas(32) signed char sB[BK][32];
+    __shared__ alignas(32) int32_t sC[BM][24];
+
+    const unsigned block_m = blockIdx.x * BM;
+    const unsigned block_n = blockIdx.y * 16u;
+    const int warp_m = threadIdx.x / 32;
+    const int wm = warp_m * 16;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int32_t> acc;
+    wmma::fill_fragment(acc, 0);
+
+    for (unsigned k0 = 0; k0 < K; k0 += BK) {
+        for (unsigned idx = threadIdx.x; idx < BM * BK; idx += blockDim.x) {
+            const unsigned r = idx / BK;
+            const unsigned c = idx % BK;
+            const unsigned gm = block_m + r;
+            const unsigned gk = k0 + c;
+            sA[c][r] = (gm < M && gk < K) ? A[(size_t)gm * K + gk] : (signed char)0;
+        }
+        for (unsigned idx = threadIdx.x; idx < 16u * BK; idx += blockDim.x) {
+            const unsigned r = idx / BK;
+            const unsigned c = idx % BK;
+            const unsigned gn = block_n + r;
+            const unsigned gk = k0 + c;
+            sB[c][r] = (gn < N && gk < K) ? B[(size_t)gn * K + gk] : (signed char)0;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned k16 = 0; k16 < BK; k16 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::col_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
+            wmma::load_matrix_sync(fa, &sA[k16][wm], BM + 16);
+            wmma::load_matrix_sync(fb, &sB[k16][0], 32);
+            wmma::mma_sync(acc, fa, fb, acc);
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&sC[wm][0], acc, 24, wmma::mem_row_major);
+    __syncthreads();
+    for (unsigned idx = threadIdx.x; idx < BM * 16u; idx += blockDim.x) {
+        const unsigned r = idx / 16u;
+        const unsigned c = idx % 16u;
+        const unsigned gm = block_m + r;
+        const unsigned gn = block_n + c;
+        if (gm < M && gn < N) {
+            const float s = (scale_a != nullptr) ? scale_a[gm] : 1.0f;
+            out[(size_t)gn * M + gm] = (float)sC[r][c] * s;
+        }
+    }
+}
+
+// ---- packed int8 weights: IMMA on tensor cores (T1-1) -------------------
     // The packed payload already lives in device memory, so the int8 kernel
     // reads it in place — the earlier version copied the whole weight matrix
     // with a device-to-device memcpy on every call, which doubled the traffic
@@ -2095,10 +2155,20 @@ touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, tou
             reinterpret_cast<const float *>(buf_payload(x_q8)), g_prefill_x8, g_prefill_xscale,
             N, K);
         const auto *wbase = static_cast<const unsigned char *>(wp);
-        k_gemm_imma_int8<<<dim3(bm, bn), 256, 0, g_streams[stream_id]>>>(
-            reinterpret_cast<const signed char *>(wbase + ph.data_off), g_prefill_x8,
-            reinterpret_cast<float *>(buf_payload(out)), M, N, K,
-            reinterpret_cast<const float *>(wbase + ph.scale_off));
+        if (N >= 32u) {
+            // split-N: one 16-col tile per block, 4x more blocks than the
+            // 64-col variant for the same N (better SM occupancy).
+            const dim3 g2(bm, (N + 15u) / 16u);
+            k_gemm_imma_int8_n16<<<g2, 256, 0, g_streams[stream_id]>>>(
+                reinterpret_cast<const signed char *>(wbase + ph.data_off), g_prefill_x8,
+                reinterpret_cast<float *>(buf_payload(out)), M, N, K,
+                reinterpret_cast<const float *>(wbase + ph.scale_off));
+        } else {
+            k_gemm_imma_int8<<<dim3(bm, bn), 256, 0, g_streams[stream_id]>>>(
+                reinterpret_cast<const signed char *>(wbase + ph.data_off), g_prefill_x8,
+                reinterpret_cast<float *>(buf_payload(out)), M, N, K,
+                reinterpret_cast<const float *>(wbase + ph.scale_off));
+        }
         // fold the per-token activation scale into out[n*M + m]
         k_scale_cols_fp32<<<N, 256, 0, g_streams[stream_id]>>>(
             reinterpret_cast<float *>(buf_payload(out)), g_prefill_xscale, M, N);
