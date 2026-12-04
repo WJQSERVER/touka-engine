@@ -4,14 +4,14 @@
 // The generation callback is a stub until the weight path is wired end-to-end;
 // everything else (routing, framing, streaming protocol) is the real thing.
 #include "touka/log.h"
+#include <stdlib.h>
 #include "touka/sse_server.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Placeholder generator: emits a fixed marker token until the engine's decode
-// loop is connected. Returning 0 ends the stream (SSE "data: [DONE]").
+// Fallback generator when no model is configured: emits a fixed marker.
 static size_t stub_next_token(void *ctx, char *out, size_t cap) {
     (void)ctx;
     const char *s = "touka";
@@ -20,13 +20,82 @@ static size_t stub_next_token(void *ctx, char *out, size_t cap) {
     return n;
 }
 
+// Real generator: runs one forward step per token and greedy-samples the next.
+// `ctx` is a touka_forward_t created at startup from the converted repo.
+#include "touka/forward.h"
+
+typedef struct {
+    touka_forward_t *fw;
+    int32_t last_token;
+    size_t vocab;
+} gen_ctx_t;
+
+static size_t real_next_token(void *ctx, char *out, size_t cap) {
+    gen_ctx_t *g = (gen_ctx_t *)ctx;
+    if (g->fw == nullptr || g->vocab == 0) {
+        return 0;
+    }
+    float *logits = (float *)malloc(g->vocab * sizeof(float));
+    if (logits == nullptr) {
+        return 0;
+    }
+    const touka_status_t st =
+        touka_forward_step(g->fw, g->last_token, logits, g->vocab);
+    if (st != TOUKA_OK) {
+        free(logits);
+        return 0;
+    }
+    const int32_t next = touka_forward_argmax(logits, g->vocab);
+    free(logits);
+    if (next < 0) {
+        return 0;
+    }
+    g->last_token = next;
+    // token -> text: the real tokenizer lands next; emit the id as text
+    const int n = snprintf(out, cap, "[%d]", next);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
 int touka_cmd_serve(int argc, char **argv) {
     touka_sse_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = 8080;
     cfg.model_name = "touka-local";
-    cfg.gen_ctx = nullptr;
-    cfg.next_token = stub_next_token;
+    // Wire the real generator once a converted repo is provided via
+    // TOUKA_MODEL_DIR. Without it the server still starts (protocol smoke).
+    static gen_ctx_t gctx;
+    static touka_forward_t *fw = nullptr;
+    const char *model_dir = getenv("TOUKA_MODEL_DIR");
+    if (model_dir != nullptr) {
+        touka_forward_config_t fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        fcfg.repo_dir = model_dir;
+        fcfg.backend = nullptr; // resolved by the caller in a full integration
+        fcfg.n_layers = 24;
+        fcfg.hidden = 2304;
+        fcfg.kv_heads = 8;
+        fcfg.head_dim = 128;
+        fcfg.n_experts = 128;
+        fcfg.top_k = 8;
+        fcfg.intermediate = 1152;
+        fcfg.core_start = 6;
+        fcfg.core_end = 18;
+        fcfg.core_passes = 3;
+        if (touka_forward_init(&fcfg, &fw) == TOUKA_OK) {
+            gctx.fw = fw;
+            gctx.vocab = 200058;
+            gctx.last_token = 1;
+            cfg.gen_ctx = &gctx;
+            cfg.next_token = real_next_token;
+            TOUKA_LOGI("serve: real generator wired (repo=%s)", model_dir);
+        } else {
+            TOUKA_LOGW("serve: forward init failed, falling back to stub");
+        }
+    }
+    if (cfg.next_token == nullptr) {
+        cfg.gen_ctx = nullptr;
+        cfg.next_token = stub_next_token;
+    }
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
