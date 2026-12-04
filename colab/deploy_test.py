@@ -39,7 +39,7 @@ def fetch(name, dest_dir="repo"):
         os.makedirs(dest_dir, exist_ok=True)
         url = f"{BASE}/{name}"
         print(f"$ curl -L {url} -o {path}", flush=True)
-        r = subprocess.run(["curl", "-sL", url, "-o", path], capture_output=True, text=True)
+        r = subprocess.run(["curl", "-L", "--progress-bar", url, "-o", path], capture_output=True, text=True)
         if r.returncode != 0:
             sys.exit(r.returncode)
     return path
