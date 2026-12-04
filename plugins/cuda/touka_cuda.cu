@@ -2032,7 +2032,10 @@ __global__ void k_gemm_imma_int8_n16(const signed char *A, const signed char *B,
 
     const unsigned block_m = blockIdx.x * BM;
     const unsigned block_n = blockIdx.y * 16u;
-    const int warp_m = threadIdx.x / 32;
+    // 8 warps per block, but the 64-row tile only has 4 row-fragments: the
+    // first 4 warps compute, the rest idle. warp_m must be 0..3 (wm <= 48),
+    // never 0..7 (wm = 112 would index past the 64-row smem tile).
+    const int warp_m = (threadIdx.x / 32) % 4;
     const int wm = warp_m * 16;
     wmma::fragment<wmma::accumulator, 16, 16, 16, int32_t> acc;
     wmma::fill_fragment(acc, 0);
