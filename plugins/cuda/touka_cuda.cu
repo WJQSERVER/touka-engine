@@ -2018,42 +2018,7 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
     return e == cudaSuccess ? TOUKA_OK : cuda_err("moe launch", e);
 }
 
-touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
-                                      uint32_t M, uint32_t N, uint32_t K, uint32_t stream_id) {
-    if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
-        set_err("gemm: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
-        return TOUKA_ERR_INVALID_ARG;
-    }
-    if (M == 0 || N == 0 || K == 0) {
-        set_err("gemm: degenerate dims (M=%u N=%u K=%u)", M, N, K);
-        return TOUKA_ERR_INVALID_ARG;
-    }
-    size_t w_bytes = 0;
-    size_t x_bytes = 0;
-    size_t o_bytes = 0;
-    if (touka_mul_ovf(static_cast<size_t>(M), K, &w_bytes) ||
-        touka_mul_ovf(w_bytes, sizeof(float), &w_bytes) ||
-        touka_mul_ovf(static_cast<size_t>(N), K, &x_bytes) ||
-        touka_mul_ovf(x_bytes, sizeof(float), &x_bytes) ||
-        touka_mul_ovf(static_cast<size_t>(N), M, &o_bytes) ||
-        touka_mul_ovf(o_bytes, sizeof(float), &o_bytes)) {
-        set_err("gemm: geometry overflows");
-        return TOUKA_ERR_RANGE;
-    }
-    touka_status_t st = buf_check(out, 0, o_bytes);
-    if (st != TOUKA_OK) {
-        return st;
-    }
-    st = buf_check(x_q8, 0, x_bytes);
-    if (st != TOUKA_OK) {
-        return st;
-    }
-    st = buf_check(w_packed, 0, 1u); // handle validity only; size checked below
-    if (st != TOUKA_OK) {
-        return st;
-    }
-    const size_t w_buf_bytes = buf_size(w_packed);
-    // Split-N variant: one 16-column output tile per block instead of 64, so the
+// Split-N variant: one 16-column output tile per block instead of 64, so the
 // grid has 4x more blocks for the same geometry (N=512: 32 vs 8). Each block
 // runs one wmma fragment wide, which fits sm_75's 8 warps per block naturally.
 __global__ void k_gemm_imma_int8_n16(const signed char *A, const signed char *B, float *out,
@@ -2112,6 +2077,44 @@ __global__ void k_gemm_imma_int8_n16(const signed char *A, const signed char *B,
         }
     }
 }
+touka_status_t cuda_prefill_gemm_idot(touka_buf_t out, touka_buf_t w_packed, touka_buf_t x_q8,
+                                      uint32_t M, uint32_t N, uint32_t K, uint32_t stream_id) {
+    if (stream_id >= TOUKA_CUDA_MAX_STREAMS) {
+        set_err("gemm: stream %u exceeds cap %u", stream_id, TOUKA_CUDA_MAX_STREAMS);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    if (M == 0 || N == 0 || K == 0) {
+        set_err("gemm: degenerate dims (M=%u N=%u K=%u)", M, N, K);
+        return TOUKA_ERR_INVALID_ARG;
+    }
+    size_t w_bytes = 0;
+    size_t x_bytes = 0;
+    size_t o_bytes = 0;
+    if (touka_mul_ovf(static_cast<size_t>(M), K, &w_bytes) ||
+        touka_mul_ovf(w_bytes, sizeof(float), &w_bytes) ||
+        touka_mul_ovf(static_cast<size_t>(N), K, &x_bytes) ||
+        touka_mul_ovf(x_bytes, sizeof(float), &x_bytes) ||
+        touka_mul_ovf(static_cast<size_t>(N), M, &o_bytes) ||
+        touka_mul_ovf(o_bytes, sizeof(float), &o_bytes)) {
+        set_err("gemm: geometry overflows");
+        return TOUKA_ERR_RANGE;
+    }
+    touka_status_t st = buf_check(out, 0, o_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(x_q8, 0, x_bytes);
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    st = buf_check(w_packed, 0, 1u); // handle validity only; size checked below
+    if (st != TOUKA_OK) {
+        return st;
+    }
+    const size_t w_buf_bytes = buf_size(w_packed);
+
+
+
 
 // ---- packed int8 weights: IMMA on tensor cores (T1-1) -------------------
     // The packed payload already lives in device memory, so the int8 kernel
