@@ -73,6 +73,9 @@ def main():
     # refmt decoder self-test on the host (no GPU, no repo)
     sh(f"build-cuda/touka_refmt_decode selftest")
 
+    # END-TO-END TPS at official geometry (decode + prefill)
+    sh(f"build-cuda/touka_tps_bench {plugin} 32 512")
+
     print("\nT1/T2 validation: DONE", flush=True)
 
 
