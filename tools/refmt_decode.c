@@ -362,12 +362,14 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
     // --- parse the linears list (same brace-matching walk as the CLI decode) ---
     const char *lins = strstr(meta, "\"linears\"");
     if (lins == nullptr) {
+        fprintf(stderr, "refmt: meta has no linears key\n");
         free(meta);
         free(st.base);
         return -1;
     }
     const char *obj = strchr(lins, '{');
     if (obj == nullptr) {
+        fprintf(stderr, "refmt: linears is not an object\n");
         free(meta);
         free(st.base);
         return -1;
@@ -375,70 +377,78 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
     lin_meta_t lins_arr[64];
     uint32_t nlins = 0;
     {
+        // Robust walk (same logic as the convert branch): entries are
+        // "<name>":{...}; the closing brace also terminates the last entry
+        // (a single-linear layer has no comma, and the last entry of any
+        // layer never has one either).
         const char *p = obj + 1;
-        int depth = 1;
-        const char *ent_start = p;
         while (*p && nlins < 64u) {
-            if (*p == '{') depth++;
-            else if (*p == '}') {
-                depth--;
-                if (depth == 0) break;
-            } else if (*p == ',' && depth == 1) {
-                const size_t len = (size_t)(p - ent_start);
-                char *ent = xmalloc(len + 1);
-                memcpy(ent, ent_start, len);
-                ent[len] = 0;
-                lin_meta_t *L = &lins_arr[nlins];
-                memset(L, 0, sizeof(*L));
-                const char *q = strchr(ent, '"');
-                const char *qe = q ? strchr(q + 1, '"') : nullptr;
-                const char *body = qe ? strchr(qe + 1, '{') : nullptr;
-                if (q && qe && body) {
-                    const size_t nlen = (size_t)(qe - q - 1);
-                    if (nlen < sizeof(L->name)) {
-                        memcpy(L->name, q + 1, nlen);
-                        L->name[nlen] = 0;
-                    }
-                }
-                char fmt[16] = "", safe[128] = "";
-                uint64_t v = 0;
-                if (body) {
-                    if (json_str_at(body, "fmt", fmt, sizeof(fmt))) {
-                        snprintf(L->fmt, sizeof(L->fmt), "%s", fmt);
-                    }
-                    if (json_str_at(body, "safe", safe, sizeof(safe)) && safe[0]) {
-                        snprintf(L->tensor, sizeof(L->tensor), "lin_%s", safe);
-                    } else {
-                        char tmp[192];
-                        size_t tl = strlen(L->name);
-                        if (tl >= sizeof(tmp)) tl = sizeof(tmp) - 1;
-                        memcpy(tmp, L->name, tl);
-                        tmp[tl] = 0;
-                        for (char *c = tmp; *c; c++) {
-                            if (*c == '.') *c = '_';
-                        }
-                        memcpy(L->tensor, tmp, tl + 1);
-                    }
-                    json_uint_at(body, "m", &v); L->m = (uint32_t)v;
-                    json_uint_at(body, "n", &v); L->n = (uint32_t)v;
-                    json_uint_at(body, "k", &v); L->k = (uint32_t)v;
-                    json_uint_at(body, "K", &v); L->K = (uint32_t)v;
-                    json_uint_at(body, "g", &v); L->g = (uint32_t)v;
-                    json_uint_at(body, "hash_mult", &v); L->hash_mult = v;
-                    L->out_rot = strstr(body, "\"out_rot\": true") != nullptr ||
-                                 strstr(body, "\"out_rot\":true") != nullptr;
-                }
-                if (L->fmt[0] && L->m != 0 && L->n != 0) {
-                    nlins++;
-                }
-                free(ent);
-                ent_start = p + 1;
+            if (*p == '}') break;
+            const char *q = strchr(p, '"');
+            if (q == nullptr) break;
+            const char *qe = strchr(q + 1, '"');
+            if (qe == nullptr) break;
+            const char *body = strchr(qe, '{');
+            if (body == nullptr) break;
+            int depth = 1;
+            const char *bend = body + 1;
+            while (*bend && depth > 0) {
+                if (*bend == '{') depth++;
+                else if (*bend == '}') depth--;
+                bend++;
             }
-            p++;
+            if (depth != 0) break;
+
+            const size_t blen = (size_t)(bend - body);
+            char *ent = xmalloc(blen + 1);
+            memcpy(ent, body, blen);
+            ent[blen] = 0;
+
+            lin_meta_t *L = &lins_arr[nlins];
+            memset(L, 0, sizeof(*L));
+            const size_t nlen = (size_t)(qe - q - 1);
+            if (nlen < sizeof(L->name)) {
+                memcpy(L->name, q + 1, nlen);
+                L->name[nlen] = 0;
+            }
+            char fmt[16] = "", safe[128] = "";
+            uint64_t v = 0;
+            if (json_str_at(ent, "fmt", fmt, sizeof(fmt))) {
+                snprintf(L->fmt, sizeof(L->fmt), "%s", fmt);
+            }
+            if (json_str_at(ent, "safe", safe, sizeof(safe)) && safe[0]) {
+                snprintf(L->tensor, sizeof(L->tensor), "lin_%s", safe);
+            } else {
+                char tmp[192];
+                size_t tl = strlen(L->name);
+                if (tl >= sizeof(tmp)) tl = sizeof(tmp) - 1;
+                memcpy(tmp, L->name, tl);
+                tmp[tl] = 0;
+                for (char *c = tmp; *c; c++) {
+                    if (*c == '.') *c = '_';
+                }
+                memcpy(L->tensor, tmp, tl + 1);
+            }
+            json_uint_at(ent, "m", &v); L->m = (uint32_t)v;
+            json_uint_at(ent, "n", &v); L->n = (uint32_t)v;
+            json_uint_at(ent, "k", &v); L->k = (uint32_t)v;
+            json_uint_at(ent, "K", &v); L->K = (uint32_t)v;
+            json_uint_at(ent, "g", &v); L->g = (uint32_t)v;
+            json_uint_at(ent, "hash_mult", &v); L->hash_mult = v;
+            L->out_rot = strstr(ent, "\"out_rot\": true") != nullptr ||
+                         strstr(ent, "\"out_rot\":true") != nullptr;
+            if (L->fmt[0] && L->m != 0 && L->n != 0) {
+                nlins++;
+            }
+            free(ent);
+            p = bend;
+            while (*p == ' ') p++;
+            if (*p == ',') p++;
         }
     }
     free(meta);
     if (nlins == 0) {
+        fprintf(stderr, "refmt: layer decode: no linears parsed from meta\n");
         free(st.base);
         return -1;
     }
@@ -458,6 +468,7 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
         const lin_meta_t *L = &lins_arr[i];
         const int kb = fmt_kbits(L->fmt);
         if (kb <= 0) {
+            fprintf(stderr, "refmt: skip %s (fmt=%s, kbits=%d)\n", L->name, L->fmt, kb);
             continue;
         }
         char codes_name[256], scales_name[256], lv_name[256];
@@ -804,246 +815,26 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "decode") != 0 || argc < 4) {
-        fprintf(stderr, "decode needs <packed.safetensors> <meta.json>\n");
+        fprintf(stderr,
+                "usage: %s selftest\n"
+                "       %s convert <official-repo-dir> <out-dir>\n"
+                "       %s decode <packed.safetensors> <meta.json> [--i8 <dir>]\n",
+                argv[0], argv[0], argv[0]);
         return 2;
     }
-    const char *st_path = argv[2];
-    const char *meta_path = argv[3];
-    const char *i8_out = nullptr;
-    for (int i = 4; i < argc - 1; i++) {
-        if (strcmp(argv[i], "--i8") == 0) {
-            i8_out = argv[i + 1];
-        }
-    }
+    // decode: one layer through the same worker the convert path uses, so
+    // there is exactly ONE meta parser and ONE tensor-naming scheme.
 
-    // load meta
-    FILE *mf = fopen(meta_path, "rb");
-    if (mf == nullptr) {
-        die("cannot open meta.json");
-    }
-    fseek(mf, 0, SEEK_END);
-    const long msz = ftell(mf);
-    fseek(mf, 0, SEEK_SET);
-    char *meta = xmalloc((size_t)msz + 1);
-    if (fread(meta, 1, (size_t)msz, mf) != (size_t)msz) {
-        fclose(mf);
-        die("short meta read");
-    }
-    meta[msz] = 0;
-    fclose(mf);
-
-    st_file_t st;
-    st_load(&st, st_path);
-
-    // Parse the linears list. layer_XX_meta.json is a small flat JSON object:
-    //   {"layer":N,"linears":{"<name>":{"fmt":..,"m":..,"n":..,"k":..,
-    //     "K":..,"g":..,"hash_mult":..,"out_rot":..,"safe":"<tensor stem>"},
-    //     ...}, "experts":{...}}
-    // A brace-matching walk over the "linears" object is far more reliable than
-    // scanning for individual keys (the earlier version silently dropped
-    // linears whose key order differed).
-    uint32_t nlins = 0;
-    const char *lins = strstr(meta, "\"linears\"");
-    if (lins == nullptr) {
-        die("meta.json has no \"linears\"");
-    }
-    const char *obj = strchr(lins, '{');
-    if (obj == nullptr) {
-        die("linears is not an object");
-    }
-    lin_meta_t lins_arr[64];
     {
-        const char *p = obj + 1;
-        int depth = 1;
-        const char *ent_start = p;
-        uint32_t n = 0;
-        while (*p && n < 64u) {
-            if (*p == '{') {
-                depth++;
-            } else if (*p == '}') {
-                depth--;
-                if (depth == 0) {
-                    break;
-                }
-            } else if (*p == ',' && depth == 1) {
-                // one top-level entry: ent_start .. p
-                size_t len = (size_t)(p - ent_start);
-                char *ent = xmalloc(len + 1);
-                memcpy(ent, ent_start, len);
-                ent[len] = 0;
-                lin_meta_t *L = &lins_arr[n];
-                memset(L, 0, sizeof(*L));
-                // entry: "<name>":{...}
-                const char *q = strchr(ent, '"');
-                const char *qe = q ? strchr(q + 1, '"') : nullptr;
-                const char *body = qe ? strchr(qe + 1, '{') : nullptr;
-                if (q && qe && body) {
-                    const size_t nlen = (size_t)(qe - q - 1);
-                    if (nlen < sizeof(L->name)) {
-                        memcpy(L->name, q + 1, nlen);
-                        L->name[nlen] = 0;
-                    }
-                }
-                char fmt[16] = "";
-                char safe[128] = "";
-                uint64_t v = 0;
-                if (body) {
-                    if (json_str_at(body, "fmt", fmt, sizeof(fmt))) {
-                        snprintf(L->fmt, sizeof(L->fmt), "%s", fmt);
-                    }
-                    if (json_str_at(body, "safe", safe, sizeof(safe)) && safe[0]) {
-                        // safetensors keys carry a "lin_" prefix that the meta's
-                        // "safe" field omits (verified against the real header:
-                        // safe=self_attn_q_proj_linear -> lin_self_attn_q_proj_linear)
-                        snprintf(L->tensor, sizeof(L->tensor), "lin_%s", safe);
-                    } else {
-                        // fall back to the entry name with dots -> underscores
-                        char tmp[192];
-                        size_t tl = strlen(L->name);
-                        if (tl >= sizeof(tmp)) tl = sizeof(tmp) - 1;
-                        memcpy(tmp, L->name, tl);
-                        tmp[tl] = 0;
-                        for (char *c = tmp; *c; c++) {
-                            if (*c == '.') *c = '_';
-                        }
-                        memcpy(L->tensor, tmp, tl + 1);
-                    }
-                    json_uint_at(body, "m", &v); L->m = (uint32_t)v;
-                    json_uint_at(body, "n", &v); L->n = (uint32_t)v;
-                    json_uint_at(body, "k", &v); L->k = (uint32_t)v;
-                    json_uint_at(body, "K", &v); L->K = (uint32_t)v;
-                    json_uint_at(body, "g", &v); L->g = (uint32_t)v;
-                    json_uint_at(body, "hash_mult", &v); L->hash_mult = v;
-                    L->out_rot = strstr(body, "\"out_rot\": true") != nullptr ||
-                                 strstr(body, "\"out_rot\":true") != nullptr;
-                }
-                if (L->fmt[0] && L->m != 0 && L->n != 0) {
-                    n++;
-                }
-                free(ent);
-                ent_start = p + 1;
-            }
-            p++;
+        static char manifest_line[8];
+        manifest_line[0] = 0;
+        const int n = refmt_decode_layer(argv[2], argv[3], "decoded_layer.safetensors",
+                                         manifest_line);
+        if (n < 0) {
+            fprintf(stderr, "decode failed (see diagnostics above)\n");
+            return 1;
         }
-        nlins = n;
-        for (uint32_t i = 0; i < n; i++) {
-            lins_arr[i].fmt_id = 0;
-        }
+        printf("decode: %d linear(s) written to decoded_layer.safetensors\n", n);
+        return 0;
     }
-    if (nlins == 0) {
-        die("no linears found in meta");
-    }
-
-    unsigned supported = 0, draft = 0;
-    for (uint32_t i = 0; i < nlins; i++) {
-        const lin_meta_t *L = &lins_arr[i];
-        const int kb = fmt_kbits(L->fmt);
-        char codes_name[256], scales_name[256];
-        snprintf(codes_name, sizeof(codes_name), "%s_codes", L->tensor);
-        snprintf(scales_name, sizeof(scales_name), "%s_scales", L->tensor);
-        (void)codes_name;
-
-        if (kb > 0) {
-            st_tensor_t tc, sc, lv, sin, sout;
-            const int have_codes = st_tensor2(&st, codes_name, &tc);
-            const int have_scales = st_tensor2(&st, scales_name, &sc);
-            if (!have_codes || !have_scales) {
-                printf("  %-46s fmt=%-5s m=%-5u n=%-5u  MISSING tensors\n", L->name, L->fmt,
-                       L->m, L->n);
-                continue;
-            }
-            // size check in ELEMENTS: U32 words vs U8 bytes
-            const size_t words = ((size_t)L->n * kb + 31u) / 32u;
-            const size_t bytes = ((size_t)L->n * kb + 7u) / 8u;
-            const size_t expect = tc.is_u32 ? (size_t)L->m * words * 4u
-                                            : (size_t)L->m * bytes;
-            if (tc.bytes != expect) {
-                printf("  %-46s fmt=%-5s m=%-5u n=%-5u  SIZE MISMATCH got=%zu want=%zu (%s)\n",
-                       L->name, L->fmt, L->m, L->n, tc.bytes, expect,
-                       tc.is_u32 ? "U32" : "U8");
-                continue;
-            }
-            // optional levels table (rtr*/ht*): <name>_levels
-            char lv_name[256];
-            snprintf(lv_name, sizeof(lv_name), "%s_levels", L->tensor);
-            const int have_levels = st_tensor2(&st, lv_name, &lv);
-            char sin_name[256], sout_name[256];
-            snprintf(sin_name, sizeof(sin_name), "%s_signs_in", L->tensor);
-            snprintf(sout_name, sizeof(sout_name), "%s_signs_out", L->tensor);
-            const int have_sin = st_tensor2(&st, sin_name, &sin);
-            const int have_sout = st_tensor2(&st, sout_name, &sout);
-            const float *lvp = have_levels ? (const float *)lv.data : nullptr;
-            const float *sinp = have_sin ? (const float *)sin.data : nullptr;
-            const signed char *soutp =
-                have_sout ? (const signed char *)sout.data : nullptr;
-            float *W = xmalloc((size_t)L->m * L->n * 4);
-            decode_kbits(tc.data, tc.is_u32, lvp, sinp, soutp, (const float *)sc.data,
-                         L->m, L->n, (uint32_t)kb, have_levels, W);
-            printf("  %-46s fmt=%-5s m=%-5u n=%-5u k=%u  DECODED ok (%s, %zu bytes%s)\n",
-                   L->name, L->fmt, L->m, L->n, (uint32_t)kb, tc.is_u32 ? "U32" : "U8",
-                   tc.bytes, have_levels ? ", levels" : "");
-            if (i8_out != nullptr) {
-                // per-row requantize to int8 (same header as touka_pack_hdr)
-                const size_t codes8 = (size_t)L->m * L->n;
-                const size_t total = PACK_HDR_BYTES + codes8 + (size_t)L->m * 4u;
-                unsigned char *buf = xmalloc(total);
-                memset(buf, 0, total);
-                uint32_t *h = (uint32_t *)buf;
-                h[0] = PACK_MAGIC;
-                h[1] = 1u;
-                h[2] = 1u;
-                h[3] = L->m;
-                h[4] = L->n;
-                h[5] = PACK_HDR_BYTES;
-                h[6] = (uint32_t)(PACK_HDR_BYTES + codes8);
-                int8_t *q = (int8_t *)(buf + PACK_HDR_BYTES);
-                float *sc = (float *)(buf + PACK_HDR_BYTES + codes8);
-                for (uint32_t r = 0; r < L->m; r++) {
-                    float amax = 0.0f;
-                    const float *row = W + (size_t)r * L->n;
-                    for (uint32_t c = 0; c < L->n; c++) {
-                        const float v = fabsf(row[c]);
-                        if (v > amax) amax = v;
-                    }
-                    const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
-                    sc[r] = s;
-                    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-                    for (uint32_t c = 0; c < L->n; c++) {
-                        float v = row[c] * inv;
-                        v = fminf(127.0f, fmaxf(-127.0f, rintf(v)));
-                        q[(size_t)r * L->n + c] = (int8_t)v;
-                    }
-                }
-                char outn[320];
-                snprintf(outn, sizeof(outn), "%s/%s.packed", i8_out, L->tensor);
-                // i8_out is a directory prefix here
-                FILE *of = fopen(outn, "wb");
-                if (of == nullptr) {
-                    die("cannot write packed output");
-                }
-                fwrite(buf, 1, total, of);
-                fclose(of);
-                printf("      -> wrote %s (%zu bytes)\n", outn, total);
-                free(buf);
-            }
-            free(W);
-            supported++;
-            continue;
-        }
-        // codebook formats: report the evidence rather than guessing
-        st_tensor_t tc;
-        const int have_codes = st_tensor2(&st, codes_name, &tc);
-        printf("  %-46s fmt=%-5s m=%-5u n=%-5u k=%u K=%-5u g=%u hash=0x%llx out_rot=%d"
-               "  codes=%s %zu elems (k-bit stream: %s)\n",
-               L->name, L->fmt, L->m, L->n, L->k, L->K, L->g,
-               (unsigned long long)L->hash_mult, L->out_rot,
-               have_codes ? (tc.is_u32 ? "U32" : "U8") : "--",
-               have_codes ? tc.bytes / (tc.is_u32 ? 4u : 1u) : 0u,
-               tc.is_u32 ? "index" : "direct");
-        draft++;
-    }
-    printf("refmt: %u linear(s) decoded, %u DRAFT (codebook formats)\n", supported, draft);
-    free(meta);
-    free(st.base);
-    return 0;
 }
