@@ -731,7 +731,9 @@ int main(int argc, char **argv) {
             FILE *p = popen(cmd, "r");
             char hex[65] = "";
             if (p != nullptr) {
-                (void)fgets(hex, sizeof(hex), p);
+                if (fgets(hex, sizeof(hex), p) == nullptr) {
+                    hex[0] = 0;
+                }
                 pclose(p);
             }
             const size_t flen = strlen(hex);
