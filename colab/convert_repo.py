@@ -54,6 +54,7 @@ def main():
         sh("git -C touka-engine reset --hard FETCH_HEAD")
     os.chdir("touka-engine")
 
+    sh("apt-get update -qq && apt-get install -y -qq ninja-build", check=False)
     sh("cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_BUILD_TYPE=Release "
        "-DTOUKA_WERROR=ON", check=False)
     sh("cmake --build build --target touka touka_refmt_decode --parallel")
