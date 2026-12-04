@@ -141,6 +141,20 @@ block_table : [KV][pages]              int32      逻辑页 → 物理页（-1 =
 layer_00 / layer_01 共 10 个 linear 全部解码成功并 re-emit 为 touka packed int8
 （`touka_pack_hdr` 格式，可直接喂 vtable 的 int8 路径），**0 DRAFT**。
 
+### 5.3a 官方仓库 → touka 格式转换（已实现，2026-12-04）
+
+`tools/refmt_decode.c convert <official-repo> <out-dir>` 已实现完整转换：
+- 遍历 `layer_XX_packed.safetensors` + `layer_XX_meta.json`（24 层）
+- 每层解码全部 linear（rtr4/ht3/lm6/lm8 等）→ 重新量化为 touka packed int8
+- 输出标准 safetensors（loader 直接可读）+ touka `split.json`（含 sha256 + bytes）
+- 辅助文件（luts/routers/embed/head/l18）按原名复制
+
+**Colab 实测（`colab/convert_repo.py`）**：24 层 120 个 linear 全部转换成功，
+`split.json` 的 `format_version=1`、24 个文件全部存在且尺寸/sha256 匹配。
+
+**未实现**：完整端到端 forward（embed → 24 层 → lm_head → sample）。
+当前 SSE server 的 `next_token` 仍是 stub；把转换后的权重接进推理循环是下一步。
+
 ### 5.4 packed 权重头（已实现，ABI v1 不变）
 
 `trellis_gemv` / `prefill_gemm_idot` / `trellis_moe_fused` 的 `w_packed` / `expert_ptrs`
