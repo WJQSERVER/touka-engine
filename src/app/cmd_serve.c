@@ -85,6 +85,12 @@ int touka_cmd_serve(int argc, char **argv) {
         if (lst != TOUKA_OK) {
             TOUKA_LOGW("serve: plugin load failed: %s", touka_status_str(lst));
             ops = nullptr;
+        } else if (ops->init(0, 0) != TOUKA_OK) {
+            // every other consumer (tests, benches) calls init explicitly; the
+            // server must too, or every buf_alloc fails with "backend not
+            // initialized".
+            TOUKA_LOGW("serve: plugin init failed: %s", ops->last_error());
+            ops = nullptr;
         }
     }
     if (model_dir != nullptr && ops != nullptr) {
