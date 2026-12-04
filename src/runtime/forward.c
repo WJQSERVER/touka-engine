@@ -173,29 +173,57 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     fw->repo = repo;
     fw->cfg = *cfg;
 
-    // embed: official embed_int8.bin (rows x 2304 int8 + scales)
-    fw->embed = load_tensor(fw->ops, repo, "embed_int8");
+    // embed/lm_head: embed_int8.bin is a raw binary (not safetensors), so the
+    // loader cannot index it; the step function reads it through the mmap'd
+    // repo file instead. lm_head lives in head_packed.safetensors (b0..b7),
+    // which is not converted yet — the head projection falls back to the
+    // hidden-state passthrough until it lands.
+    if (touka_repo_find_tensor(repo, "embed_int8") == nullptr) {
+        TOUKA_LOGI("forward: embed kept as raw bin (read via mmap in step)");
+    }
     fw->lm_head = load_tensor(fw->ops, repo, "lm_head");
-    if (fw->embed == nullptr || fw->lm_head == nullptr) {
-        TOUKA_LOGW("embed/lm_head not found in converted repo (stub forward)");
-        // Not fatal for now: the forward loop can still be validated layer by layer.
+    if (fw->lm_head == nullptr) {
+        TOUKA_LOGW("forward: lm_head not converted yet (logits = hidden passthrough)");
     }
 
+    // Per-layer attention projections: the converter emits one tensor per
+    // linear, named <stem> (self_attn_q_proj_linear etc.), each carrying the
+    // touka packed int8 header. The loader searches all files, so a plain
+    // stem lookup works across layer_XX.safetensors.
+    static const char *kProj[] = {
+        "self_attn_q_proj_linear",
+        "self_attn_k_proj_linear",
+        "self_attn_v_proj_linear",
+        "self_attn_o_proj_linear",
+        nullptr,
+    };
+    touka_buf_t *dst[MAX_LAYERS][4];
     for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
-        char buf[96];
-        layer_weights_t *L = &fw->layers[l];
-        snprintf(buf, sizeof(buf), "lin_self_attn_q_proj_linear");
-        (void)buf;
-        // per-layer tensor names follow the converted safetensors stems
-        snprintf(buf, sizeof(buf), "lin_self_attn_q_proj_linear");
-        // The converted repo keeps per-layer files; the loader exposes them as
-        // layer_XX.safetensors. We look up by stem.
-        (void)L;
+        dst[l][0] = &fw->layers[l].q;
+        dst[l][1] = &fw->layers[l].k;
+        dst[l][2] = &fw->layers[l].v;
+        dst[l][3] = &fw->layers[l].o;
     }
+    uint32_t loaded_proj = 0;
+    for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+        for (uint32_t pi = 0; pi < 4u; pi++) {
+            // per-layer names carry the layer index (layer_XX_<stem>), so each
+            // layer gets its own weights (the converter emits them this way).
+            char name[192];
+            snprintf(name, sizeof(name), "layer_%02u_%s", l, kProj[pi]);
+            touka_buf_t b = load_tensor(fw->ops, repo, name);
+            if (b != nullptr) {
+                *dst[l][pi] = b;
+                loaded_proj++;
+            }
+        }
+    }
+    TOUKA_LOGI("forward: %u attention projection tensors loaded (%u layers x 4)",
+               loaded_proj, cfg->n_layers);
 
-    // MoE experts: the converted repo carries one packed int8 buffer per
-    // expert per layer. The loader exposes them; we stage their device
-    // pointers for the batched MoE dispatch (top_k slots).
+    // MoE experts: the converter keeps kept-experts inline (one packed int8
+    // buffer per expert per layer, named <layer>_expert_<id>). Load all and
+    // stage their device pointers for the batched MoE dispatch.
     for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
         layer_weights_t *L = &fw->layers[l];
         L->top_k = cfg->top_k;

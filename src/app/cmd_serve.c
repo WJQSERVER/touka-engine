@@ -22,6 +22,7 @@ static size_t stub_next_token(void *ctx, char *out, size_t cap) {
 
 // Real generator: runs one forward step per token and greedy-samples the next.
 // `ctx` is a touka_forward_t created at startup from the converted repo.
+#include "touka/backend_loader.h"
 #include "touka/forward.h"
 #include "touka/tokenizer_bpe.h"
 
@@ -76,7 +77,16 @@ int touka_cmd_serve(int argc, char **argv) {
     static gen_ctx_t gctx;
     static touka_forward_t *fw = nullptr;
     const char *model_dir = getenv("TOUKA_MODEL_DIR");
-    if (model_dir != nullptr) {
+    const char *plugin_path = getenv("TOUKA_PLUGIN");
+    const touka_tensor_ops_t *ops = nullptr;
+    if (plugin_path != nullptr) {
+        const touka_status_t lst = touka_backend_load(plugin_path, &ops);
+        if (lst != TOUKA_OK) {
+            TOUKA_LOGW("serve: plugin load failed: %s", touka_status_str(lst));
+            ops = nullptr;
+        }
+    }
+    if (model_dir != nullptr && ops != nullptr) {
         char tkpath[512];
         snprintf(tkpath, sizeof(tkpath), "%s/tokenizer.json", model_dir);
         touka_tok_bpe_t *tk = nullptr;
@@ -87,7 +97,7 @@ int touka_cmd_serve(int argc, char **argv) {
         touka_forward_config_t fcfg;
         memset(&fcfg, 0, sizeof(fcfg));
         fcfg.repo_dir = model_dir;
-        fcfg.backend = nullptr; // resolved by the caller in a full integration
+        fcfg.backend = ops;
         fcfg.n_layers = 24;
         fcfg.hidden = 2304;
         fcfg.kv_heads = 8;

@@ -328,6 +328,16 @@ static int fmt_kbits(const char *fmt) {
 int refmt_decode_layer(const char *st_path, const char *meta_path,
                        const char *out_safetensors, const char *manifest_line) {
     (void)manifest_line;
+    // layer index from the file name: layer_XX_packed.safetensors -> XX.
+    // Output tensor names carry it (layer_XX_<stem>) so the loader can find
+    // per-layer weights; all 24 layers share the same stems otherwise.
+    uint32_t layer_idx = 0;
+    {
+        const char *l = strstr(st_path, "layer_");
+        if (l != nullptr) {
+            layer_idx = (uint32_t)strtoul(l + 6, nullptr, 10);
+        }
+    }
 
     // --- read meta.json ---
     FILE *mf = fopen(meta_path, "rb");
@@ -509,7 +519,8 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
                 q[(size_t)r * L->n + c] = (int8_t)v;
             }
         }
-        snprintf(outs[nouts].name, sizeof(outs[nouts].name), "%s", L->tensor);
+        snprintf(outs[nouts].name, sizeof(outs[nouts].name), "layer_%02u_%s",
+                 layer_idx, L->tensor);
         outs[nouts].data = buf;
         outs[nouts].bytes = total;
         outs[nouts].m = L->m;
