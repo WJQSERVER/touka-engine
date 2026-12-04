@@ -90,7 +90,9 @@ if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
         target_link_libraries(touka_refmt_decode PRIVATE m)
     endif()
     if(TARGET touka_sse_smoke)
-        target_link_libraries(touka_sse_smoke PRIVATE touka_sse)
+        # plugin-only builds do not create the touka_sse library; compile the
+        # server directly into the smoke tool so the Colab GPU path still works.
+        target_sources(touka_sse_smoke PRIVATE src/app/sse_server.c)
         add_test(NAME sse_smoke COMMAND touka_sse_smoke 18117)
     endif()
     if(TARGET touka_adapt_test)
