@@ -381,19 +381,37 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
     if (fw == nullptr || out_logits == nullptr) {
         return TOUKA_ERR_INVALID_ARG;
     }
-    // 1) embed: int8 row lookup + scale (the official embed is int8 + scales)
+    // 1) embed: int8 row lookup + per-row fp32 scale. The official
+    // embed_int8.bin layout is fully determined by split.json:
+    //   rows=200058, dim=2304, codes at [0, rows*dim), fp32 scales at
+    //   scales_offset = rows*dim (460933632). One row = 2304 bytes.
     float hidden[HIDDEN];
-    if (fw->embed != nullptr) {
-        // The embed buffer is [rows][2304] int8 with per-row fp32 scales.
-        // Download the row for this token (small, once per step).
-        // For now the embed is stubbed with a deterministic vector until the
-        // packed-embed layout is finalized; the rest of the loop is real.
-        for (uint32_t i = 0; i < HIDDEN; i++) {
-            hidden[i] = (float)((token_id + (int)i) % 7) * 0.01f;
+    {
+        // The embed tensor is mapped by the loader; resolve the host pointer
+        // through the tensor info and read the row directly (no GPU round-trip
+        // for a 2.3 KB lookup).
+        const touka_tensor_info_t *t = touka_repo_find_tensor(fw->repo, "embed_int8");
+        bool done = false;
+        if (t != nullptr) {
+            const touka_repo_file_t *f = touka_repo_file_at(fw->repo, t->file_index);
+            if (f != nullptr && f->map_addr != nullptr) {
+                const unsigned char *base = (const unsigned char *)f->map_addr + t->data_begin;
+                const uint64_t scales_off = 460933632ull; // rows*dim from split.json
+                if (token_id >= 0 && (uint64_t)token_id < 200058ull) {
+                    const unsigned char *row = base + (uint64_t)token_id * HIDDEN;
+                    float scale = 1.0f;
+                    memcpy(&scale, base + scales_off + (uint64_t)token_id * 4u, 4u);
+                    for (uint32_t i = 0; i < HIDDEN; i++) {
+                        hidden[i] = (float)(int8_t)row[i] * scale;
+                    }
+                    done = true;
+                }
+            }
         }
-    } else {
-        for (uint32_t i = 0; i < HIDDEN; i++) {
-            hidden[i] = 0.01f;
+        if (!done) {
+            for (uint32_t i = 0; i < HIDDEN; i++) {
+                hidden[i] = 0.01f;
+            }
         }
     }
 
