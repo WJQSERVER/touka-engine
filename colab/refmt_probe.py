@@ -94,6 +94,17 @@ def main():
 
     # 4) luts.safetensors is the shared codebook file — report its shapes
     luts = fetch("luts.safetensors")
+    # 4b) routers_effort0: the MoE router projection (hidden -> expert logits)
+    routers = fetch("routers_effort0.safetensors")
+    import struct as _s
+    with open(routers, "rb") as f:
+        (hlen,) = _s.unpack("<Q", f.read(8))
+        hdr = json.loads(f.read(hlen))
+    print("\n== routers_effort0.safetensors ==")
+    for name, info in sorted(hdr.items()):
+        if name == "__metadata__":
+            continue
+        print(f"  {name}: dtype={info.get('dtype')} shape={info.get('shape')}")
     import struct
     with open(luts, "rb") as f:
         (hlen,) = struct.unpack("<Q", f.read(8))
