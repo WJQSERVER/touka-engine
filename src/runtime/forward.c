@@ -524,7 +524,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             return st;
         }
         if (L->o != nullptr) {
-            st = ops->trellis_gemv(d_o, L->o, fw->scratch_moe, HIDDEN, QDIM, 0);
+            st = ops->trellis_gemv(d_o, L->o, fw->scratch_attn, HIDDEN, QDIM, 0);
         }
     } else {
         touka_buf_t d_attn = fw->scratch_attn;
