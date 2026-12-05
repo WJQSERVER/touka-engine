@@ -2237,6 +2237,72 @@ const touka_tensor_ops_t g_cuda_ops = {
 
 } // namespace
 
+// ---- layer-glue kernels (Phase 4: kill the per-layer host round-trips) ---------
+// The forward loop used to do, per layer: D2H hidden -> host RMSNorm -> H2D ->
+// ... -> D2H MoE output -> host residual add. On Colab's 2 vCPUs the sync
+// latency alone (48 layers x ~4 syncs) was ~55 ms/token — 2.2x the GPU work.
+// These three tiny kernels keep the hidden state on the device end to end.
+__global__ void k_rmsnorm(float *out, const float *x, const float *w, unsigned n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    __shared__ float ss[1];
+    float acc = 0.0f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) acc += x[j] * x[j];
+    // block reduce (single block, n <= 4096)
+    __shared__ float partial[32];
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (unsigned o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o, 32);
+    if (lane == 0) partial[wid] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (unsigned wj = 0; wj < (blockDim.x >> 5); ++wj) t += partial[wj];
+        ss[0] = rsqrtf(t / (float)n + 1e-6f);
+    }
+    __syncthreads();
+    out[i] = x[i] * ss[0] * (w != nullptr ? w[i] : 1.0f);
+}
+
+__global__ void k_residual_add(float *acc, const float *add, unsigned n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) acc[i] += add[i];
+}
+
+// top-k selection for the MoE router: one block, single warp.
+// in: logits[n]; out_ids/out_w: top_k indices and softmax weights.
+__global__ void k_top8(float *logits, unsigned *out_ids, float *out_w, unsigned n,
+                       unsigned top_k) {
+    __shared__ float smax[1];
+    __shared__ float sl[1];
+    if (threadIdx.x == 0) {
+        float m = -INFINITY;
+        for (unsigned e = 0; e < n; ++e) m = fmaxf(m, logits[e]);
+        smax[0] = m;
+        float l = 0.0f;
+        for (unsigned e = 0; e < n; ++e) l += __expf(logits[e] - m);
+        sl[0] = l;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    // selection-expulsion: top_k passes, zeroing the chosen logit each time
+    float sum = 0.0f;
+    for (unsigned k = 0; k < top_k; ++k) {
+        unsigned best = 0;
+        float bv = -INFINITY;
+        for (unsigned e = 0; e < n; ++e) {
+            if (logits[e] > bv) { bv = logits[e]; best = e; }
+        }
+        out_ids[k] = best;
+        out_w[k] = __expf(logits[best] - smax[0]);
+        sum += out_w[k];
+        logits[best] = -INFINITY; // expel for the next pass
+    }
+    const float inv = 1.0f / sum;
+    for (unsigned k = 0; k < top_k; ++k) out_w[k] *= inv;
+}
+
 // Standalone INT8 DP4A GEMV entry (device pointers — validation/bench path).
 // Layouts mirror the oracle: A is M*K int8 row-major, x is K int8, out is M floats.
 // Stream 0 is used; callers stage data via the plugin's buf_alloc/h2d first.
@@ -2564,6 +2630,31 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_lin_attn_multi_dev(
     // tokens on the device.
     k_lin_attn_multi<<<KV, 256, smem_bytes, g_streams[0]>>>(
         dOut, dQ, dK, dV, dState, KV, D, KV * 3u, tokens, decay);
+    return (int)cudaGetLastError();
+}
+
+// Layer-glue exports (plugin-private; ABI v1 frozen).
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_rmsnorm_dev(
+    float *dOut, const float *dX, const float *dW, uint32_t n) {
+    if (dOut == nullptr || dX == nullptr || n == 0) return -1;
+    k_rmsnorm<<<1, 256>>>(dOut, dX, dW, n);
+    return (int)cudaGetLastError();
+}
+
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_residual_dev(
+    float *dAcc, const float *dAdd, uint32_t n) {
+    if (dAcc == nullptr || dAdd == nullptr || n == 0) return -1;
+    k_residual_add<<<(n + 255u) / 256u, 256>>>(dAcc, dAdd, n);
+    return (int)cudaGetLastError();
+}
+
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_top8_dev(
+    float *dLogits, unsigned *dIds, float *dWeights, uint32_t n, uint32_t top_k) {
+    if (dLogits == nullptr || dIds == nullptr || dWeights == nullptr || n == 0 ||
+        top_k == 0 || top_k > 64u) {
+        return -1;
+    }
+    k_top8<<<1, 32>>>(dLogits, dIds, dWeights, n, top_k);
     return (int)cudaGetLastError();
 }
 

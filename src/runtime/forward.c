@@ -60,11 +60,17 @@ typedef int (*touka_lin_attn_multi_fn)(const float *, const float *, const float
                                        float *, float *, uint32_t, uint32_t, uint32_t,
                                        float);
 typedef void *(*touka_buf_payload_fn)(void *);
+typedef int (*touka_rmsnorm_fn)(float *, const float *, const float *, uint32_t);
+typedef int (*touka_residual_fn)(float *, const float *, uint32_t);
+typedef int (*touka_top8_fn)(float *, unsigned *, float *, uint32_t, uint32_t);
 
 struct touka_forward {
     const touka_tensor_ops_t *ops;
     touka_lin_attn_multi_fn lin_attn; // null when the plugin lacks the export
     touka_buf_payload_fn payload;     // device-pointer accessor (same export set)
+    touka_rmsnorm_fn rmsnorm;         // layer-glue kernels (Phase 4)
+    touka_residual_fn residual_add;
+    touka_top8_fn top8;
     touka_repo_t *repo;
     touka_buf_t embed;
     touka_buf_t lm_head;
@@ -167,6 +173,10 @@ static void *dev_ptr(const touka_forward_t *fw, touka_buf_t b) {
         return nullptr;
     }
     return fw->payload(b);
+}
+
+static void *buf_payload_of_dev(const touka_forward_t *fw, touka_buf_t b) {
+    return dev_ptr(fw, b);
 }
 
 static touka_buf_t upload_buf(const touka_tensor_ops_t *ops, const void *src, size_t bytes) {
@@ -384,6 +394,15 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     if (touka_backend_symbol("touka_tensor_buf_payload", &sym) == TOUKA_OK) {
         memcpy(&fw->payload, &sym, sizeof(fw->payload));
     }
+    if (touka_backend_symbol("touka_tensor_rmsnorm_dev", &sym) == TOUKA_OK) {
+        memcpy(&fw->rmsnorm, &sym, sizeof(fw->rmsnorm));
+    }
+    if (touka_backend_symbol("touka_tensor_residual_dev", &sym) == TOUKA_OK) {
+        memcpy(&fw->residual_add, &sym, sizeof(fw->residual_add));
+    }
+    if (touka_backend_symbol("touka_tensor_top8_dev", &sym) == TOUKA_OK) {
+        memcpy(&fw->top8, &sym, sizeof(fw->top8));
+    }
 
     fw->stats.load_ms = (now_seconds_impl() - fw->load_t0) * 1e3;
     TOUKA_LOGI("forward: load time %.2f ms", fw->stats.load_ms);
@@ -421,30 +440,43 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     layer_weights_t *L = &fw->layers[layer];
     const size_t hbytes = HIDDEN * sizeof(float);
 
-    // 1) RMSNorm
-    vec_rmsnorm(hidden_in, hidden_out, nullptr, HIDDEN);
-
-    // 2) q/k/v projections (trellis_gemv on packed int8 weights)
-    // Allocate temporary device buffers for the activations
-    touka_buf_t d_hidden = upload_buf(ops, hidden_out, hbytes);
+    // 1) RMSNorm on device (d_hidden = pre-norm hidden, already uploaded)
+    touka_buf_t d_hidden = upload_buf(ops, hidden_in, hbytes);
+    touka_buf_t d_norm = ops->buf_alloc(hbytes, 0);
     touka_buf_t d_q = ops->buf_alloc(QDIM * sizeof(float), 0);
     touka_buf_t d_k = ops->buf_alloc(KDIM * sizeof(float), 0);
     touka_buf_t d_v = ops->buf_alloc(KDIM * sizeof(float), 0);
-    touka_buf_t d_o = ops->buf_alloc(HIDDEN * sizeof(float), 0);
-    if (d_hidden == nullptr || d_q == nullptr || d_k == nullptr || d_v == nullptr ||
-        d_o == nullptr) {
+    touka_buf_t d_o = ops->buf_alloc(hbytes, 0);
+    if (d_hidden == nullptr || d_norm == nullptr || d_q == nullptr || d_k == nullptr ||
+        d_v == nullptr || d_o == nullptr) {
         return TOUKA_ERR_NOMEM;
     }
+    if (fw->rmsnorm != nullptr) {
+        const touka_status_t rst = fw->rmsnorm((float *)buf_payload_of_dev(fw, d_norm),
+                                               (const float *)buf_payload_of_dev(fw, d_hidden),
+                                               nullptr, HIDDEN);
+        if (rst != TOUKA_OK) {
+            return rst;
+        }
+    } else {
+        // fallback: host RMSNorm + upload
+        vec_rmsnorm(hidden_in, hidden_out, nullptr, HIDDEN);
+        void *pin = ops->pinned_alloc(hbytes);
+        memcpy(pin, hidden_out, hbytes);
+        (void)ops->h2d_async(d_norm, 0, pin, hbytes, 0);
+        ops->pinned_free(pin);
+    }
 
+    // 2) q/k/v projections (trellis_gemv on packed int8 weights, post-norm input)
     touka_status_t st = TOUKA_OK;
     if (L->q != nullptr) {
-        st = ops->trellis_gemv(d_q, L->q, d_hidden, QDIM, HIDDEN, 0);
+        st = ops->trellis_gemv(d_q, L->q, d_norm, QDIM, HIDDEN, 0);
     }
     if (st == TOUKA_OK && L->k != nullptr) {
-        st = ops->trellis_gemv(d_k, L->k, d_hidden, KDIM, HIDDEN, 0);
+        st = ops->trellis_gemv(d_k, L->k, d_norm, KDIM, HIDDEN, 0);
     }
     if (st == TOUKA_OK && L->v != nullptr) {
-        st = ops->trellis_gemv(d_v, L->v, d_hidden, KDIM, HIDDEN, 0);
+        st = ops->trellis_gemv(d_v, L->v, d_norm, KDIM, HIDDEN, 0);
     }
     if (st != TOUKA_OK) {
         return st;
@@ -535,53 +567,39 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         // The old host path did 128x2304 FMAs per layer on Colab's 2 vCPUs
         // (~14 ms/token over 48 layer executions).
         touka_buf_t d_rlogits = ops->buf_alloc(L->n_experts * sizeof(float), 0);
-        if (d_rlogits == nullptr) {
+        touka_buf_t d_ids = ops->buf_alloc(L->top_k * sizeof(unsigned), 0);
+        touka_buf_t d_w = ops->buf_alloc(L->top_k * sizeof(float), 0);
+        if (d_rlogits == nullptr || d_ids == nullptr || d_w == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
-        // hidden_out is the post-RMSNorm vector already on the device (d_hidden)
-        touka_status_t rst = ops->trellis_gemv(d_rlogits, L->router_packed, d_hidden,
+        // router input is the post-norm vector (d_norm)
+        touka_status_t rst = ops->trellis_gemv(d_rlogits, L->router_packed, d_norm,
                                                L->n_experts, HIDDEN, 0);
         if (rst != TOUKA_OK) {
             return rst;
         }
-        // dequantize on host: logit = code_dot * wscale[e] * xscale(hidden)
-        void *pin2 = ops->pinned_alloc(L->n_experts * sizeof(float));
-        void *pws = ops->pinned_alloc(L->n_experts * sizeof(float));
-        void *pxs = ops->pinned_alloc(sizeof(float));
-        if (pin2 == nullptr || pws == nullptr || pxs == nullptr) {
+        // top-8 + softmax on device (no D2H of logits, no host selection loop)
+        if (fw->top8 != nullptr) {
+            rst = fw->top8((float *)buf_payload_of_dev(fw, d_rlogits),
+                           (unsigned *)buf_payload_of_dev(fw, d_ids),
+                           (float *)buf_payload_of_dev(fw, d_w),
+                           L->n_experts, L->top_k);
+            if (rst != TOUKA_OK) {
+                return rst;
+            }
+        }
+        // stage ids/weights to host for the batched MoE dispatch (tiny: 64B)
+        void *pid = ops->pinned_alloc(L->top_k * sizeof(unsigned));
+        if (pid == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
-        (void)ops->d2h_async(pin2, d_rlogits, 0, L->n_experts * sizeof(float), 0);
-        (void)ops->d2h_async(pws, L->router_packed, 64u + (size_t)L->n_experts * HIDDEN,
-                             L->n_experts * sizeof(float), 0);
-        // activation scale: the trellis_gemv int8 path quantizes x per row; for
-        // the router the input is hidden_out — read its scale back from the
-        // kernel's convention (scale stored at the gemv's xscale buffer). The
-        // gemv applies wscale*xscale internally, so pin2 already carries the
-        // dequantized logits.
+        (void)ops->d2h_async(pid, d_ids, 0, L->top_k * sizeof(unsigned), 0);
         (void)ops->sync_stream(0);
-        ops->pinned_free(pws);
-        ops->pinned_free(pxs);
-        float rlogits[MAX_EXPERTS];
-        memcpy(rlogits, pin2, L->n_experts * sizeof(float));
-        ops->pinned_free(pin2);
+        memcpy(L->ids, pid, L->top_k * sizeof(unsigned));
+        ops->pinned_free(pid);
         ops->buf_free(d_rlogits);
-        // top-8 selection
-        for (uint32_t k = 0; k < L->top_k; k++) {
-            uint32_t best = 0;
-            float bv = -INFINITY;
-            for (uint32_t e = 0; e < L->n_experts; e++) {
-                bool used = false;
-                for (uint32_t kk = 0; kk < k; kk++) {
-                    if (L->ids[kk] == e) used = true;
-                }
-                if (!used && rlogits[e] > bv) {
-                    bv = rlogits[e];
-                    best = e;
-                }
-            }
-            L->ids[k] = best;
-        }
+        ops->buf_free(d_ids);
+        ops->buf_free(d_w);
     } else if (L->router_host != nullptr) {
 
         // Official router on the host-resident fp32 copy (converted ONCE at
@@ -619,31 +637,32 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         if (d_logits == nullptr || d_moe == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
-        // router logits: a small projection from hidden (packed int8)
-        // For now reuse the hidden vector as the router input (the official
-        // router is a separate linear; wiring it is the next step).
         st = ops->trellis_moe_fused(d_moe, d_logits,
                                     (const touka_buf_t *)L->moe_ptrs, L->ids, L->top_k,
                                     HIDDEN, INTERMEDIATE, layer, 0);
         if (st != TOUKA_OK) {
             return st;
         }
-        // residual: hidden_out += moe_out (download and add on host for now)
-        float moe_host[HIDDEN];
-        void *pin = ops->pinned_alloc(hbytes);
-        if (pin == nullptr) {
-            return TOUKA_ERR_NOMEM;
+        // residual: acc = norm_out + moe_out on device (no D2H)
+        if (fw->residual_add != nullptr) {
+            st = fw->residual_add((float *)buf_payload_of_dev(fw, d_norm),
+                                  (const float *)buf_payload_of_dev(fw, d_moe), HIDDEN);
         }
-        (void)ops->d2h_async(pin, d_moe, 0, hbytes, 0);
-        (void)ops->sync_stream(0);
-        memcpy(moe_host, pin, hbytes);
-        ops->pinned_free(pin);
-        vec_add(hidden_out, moe_host, HIDDEN);
         ops->buf_free(d_logits);
         ops->buf_free(d_moe);
     }
 
-    // residual with the original input
+    // download the layer output ONCE (the only D2H in the whole layer)
+    void *pout = ops->pinned_alloc(hbytes);
+    if (pout == nullptr) {
+        return TOUKA_ERR_NOMEM;
+    }
+    (void)ops->d2h_async(pout, d_norm, 0, hbytes, 0);
+    (void)ops->sync_stream(0);
+    memcpy(hidden_out, pout, hbytes);
+    ops->pinned_free(pout);
+
+    // final residual with the pre-norm input (host, one pass over 2304)
     vec_add(hidden_out, hidden_in, HIDDEN);
     return TOUKA_OK;
 }
