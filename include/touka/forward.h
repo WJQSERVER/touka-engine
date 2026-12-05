@@ -62,6 +62,9 @@ void touka_forward_get_stats(const touka_forward_t *fw, touka_forward_stats_t *o
 // Print a llama.cpp-style timing block to stderr.
 void touka_forward_print_stats(const touka_forward_t *fw);
 
+// Returns the backend's last error string (for diagnostics on step failure).
+const char *touka_forward_last_error(const touka_forward_t *fw);
+
 // Mark the start of a prefill batch / reset prefill timers.
 void touka_forward_prefill_begin(touka_forward_t *fw);
 void touka_forward_prefill_end(touka_forward_t *fw, uint32_t tokens);

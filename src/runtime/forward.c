@@ -730,6 +730,8 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         for (uint32_t p = 0; p < passes; p++) {
             const touka_status_t st = forward_layer(fw, l, fw->hidden_dev);
             if (st != TOUKA_OK) {
+                TOUKA_LOGE("forward: layer %u (pass %u) failed: %s — %s", l, p,
+                           touka_status_str(st), fw->ops->last_error());
                 return st;
             }
         }
@@ -776,6 +778,13 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         }
     }
     return TOUKA_OK;
+}
+
+const char *touka_forward_last_error(const touka_forward_t *fw) {
+    if (fw == nullptr || fw->ops == nullptr) {
+        return "(no backend)";
+    }
+    return fw->ops->last_error();
 }
 
 void touka_forward_get_stats(const touka_forward_t *fw, touka_forward_stats_t *out) {
