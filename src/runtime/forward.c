@@ -83,6 +83,7 @@ struct touka_forward {
     touka_buf_t lin_state[MAX_LAYERS];
     // device scratch buffers (reused by every layer; allocated at init)
     touka_buf_t scratch_norm, scratch_q, scratch_k, scratch_v, scratch_o, scratch_moe;
+    touka_buf_t scratch_attn; // QDIM floats (attention output, 24 heads x 128)
     touka_buf_t scratch_rlogits, scratch_ids, scratch_w;
     // persistent device hidden state (the token's hidden vector, GPU-resident)
     touka_buf_t hidden_dev;
@@ -517,7 +518,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
                           (const float *)buf_payload_of_dev(fw, d_k),
                           (const float *)buf_payload_of_dev(fw, d_v),
                           (float *)buf_payload_of_dev(fw, fw->lin_state[layer]),
-                          (float *)buf_payload_of_dev(fw, fw->scratch_moe),
+                          (float *)buf_payload_of_dev(fw, fw->scratch_attn),
                           KV_HEADS, HEAD_DIM, 1u, 0.999f);
         if (st != TOUKA_OK) {
             return st;
@@ -526,7 +527,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             st = ops->trellis_gemv(d_o, L->o, fw->scratch_moe, HIDDEN, QDIM, 0);
         }
     } else {
-        touka_buf_t d_attn = fw->scratch_moe;
+        touka_buf_t d_attn = fw->scratch_attn;
         st = ops->attn_k8v4_gqa3(d_attn, d_q, d_k, d_v, KV_HEADS, HEAD_DIM, 1u, 1u, false, 0);
         if (st != TOUKA_OK) {
             return st;
@@ -708,6 +709,7 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         fw->scratch_v = fw->ops->buf_alloc(KDIM * sizeof(float), 0);
         fw->scratch_o = fw->ops->buf_alloc(HIDDEN * sizeof(float), 0);
         fw->scratch_moe = fw->ops->buf_alloc(HIDDEN * sizeof(float), 0);
+        fw->scratch_attn = fw->ops->buf_alloc(QDIM * sizeof(float), 0);
         fw->scratch_rlogits = fw->ops->buf_alloc(MAX_EXPERTS * sizeof(float), 0);
         fw->scratch_ids = fw->ops->buf_alloc(MAX_EXPERTS * sizeof(unsigned), 0);
         fw->scratch_w = fw->ops->buf_alloc(MAX_EXPERTS * sizeof(float), 0);
