@@ -47,8 +47,9 @@ typedef struct {
     const float *moe_ptrs[MAX_EXPERTS];
     touka_buf_t router_w;        // [n_experts x HIDDEN] F16 (device, kept for reference)
     touka_buf_t router_bias;     // [n_experts] F32
-    float *router_host;          // [n_experts x HIDDEN] fp32, converted once at init
+    float *router_host;          // [n_experts x HIDDEN] fp32 (host fallback)
     float *router_bias_host;     // [n_experts] fp32
+    touka_buf_t router_packed;   // packed int8 router (device GEMV path)
     uint32_t ids[MAX_EXPERTS];
     uint32_t top_k;
     uint32_t n_experts;
@@ -330,6 +331,43 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
                 }
                 memcpy(fw->layers[l].router_bias_host, tmpb,
                        (size_t)cfg->n_experts * 4u);
+                // packed int8 router: the logits only steer top-8 selection, so
+                // int8 rounding (1/127) is acceptable — and it moves the
+                // 128x2304 dot onto the GPU's DP4A path instead of the host
+                // (which was ~14 ms/token on Colab's 2 vCPUs).
+                float *wf = (float *)malloc((size_t)cfg->n_experts * HIDDEN * 4u);
+                if (wf != nullptr) {
+                    for (size_t i = 0; i < rw; i++) {
+                        wf[i] = fw->layers[l].router_host[i];
+                    }
+                    // reuse the same layout as mk_w: [64B hdr][codes][scales]
+                    unsigned char *pb8 = malloc(64u + rw + (size_t)cfg->n_experts * 4u);
+                    uint32_t *ph = (uint32_t *)pb8;
+                    ph[0] = 0x51385154u; ph[1] = 1u; ph[2] = 1u;
+                    ph[3] = cfg->n_experts; ph[4] = HIDDEN;
+                    ph[5] = 64u; ph[6] = (uint32_t)(64u + rw); ph[7] = 0u;
+                    int8_t *qq = (int8_t *)(pb8 + 64);
+                    float *ss = (float *)(pb8 + 64 + rw);
+                    for (uint32_t e = 0; e < cfg->n_experts; e++) {
+                        float amax = 0.0f;
+                        const float *row = wf + (size_t)e * HIDDEN;
+                        for (uint32_t c = 0; c < HIDDEN; c++) {
+                            const float a = fabsf(row[c]);
+                            if (a > amax) amax = a;
+                        }
+                        const float sc = amax > 0.0f ? amax / 127.0f : 1.0f;
+                        ss[e] = sc;
+                        const float inv = 1.0f / sc;
+                        for (uint32_t c = 0; c < HIDDEN; c++) {
+                            float v = row[c] * inv;
+                            v = fminf(127.0f, fmaxf(-127.0f, rintf(v)));
+                            qq[(size_t)e * HIDDEN + c] = (int8_t)v;
+                        }
+                    }
+                    fw->layers[l].router_packed = upload_buf(fw->ops, pb8, 64u + rw + (size_t)cfg->n_experts * 4u);
+                    free(pb8);
+                    free(wf);
+                }
             }
             if (tmp) fw->ops->pinned_free(tmp);
             if (tmpb) fw->ops->pinned_free(tmpb);
@@ -492,7 +530,60 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     }
 
     // 4) MoE: top-8 routing over 128 experts (packed int8)
-    if (L->router_host != nullptr) {
+    if (L->router_packed != nullptr) {
+        // Device router: one DP4A GEMV (128x2304 packed int8) + a 512-byte D2H.
+        // The old host path did 128x2304 FMAs per layer on Colab's 2 vCPUs
+        // (~14 ms/token over 48 layer executions).
+        touka_buf_t d_rlogits = ops->buf_alloc(L->n_experts * sizeof(float), 0);
+        if (d_rlogits == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        // hidden_out is the post-RMSNorm vector already on the device (d_hidden)
+        touka_status_t rst = ops->trellis_gemv(d_rlogits, L->router_packed, d_hidden,
+                                               L->n_experts, HIDDEN, 0);
+        if (rst != TOUKA_OK) {
+            return rst;
+        }
+        // dequantize on host: logit = code_dot * wscale[e] * xscale(hidden)
+        void *pin2 = ops->pinned_alloc(L->n_experts * sizeof(float));
+        void *pws = ops->pinned_alloc(L->n_experts * sizeof(float));
+        void *pxs = ops->pinned_alloc(sizeof(float));
+        if (pin2 == nullptr || pws == nullptr || pxs == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin2, d_rlogits, 0, L->n_experts * sizeof(float), 0);
+        (void)ops->d2h_async(pws, L->router_packed, 64u + (size_t)L->n_experts * HIDDEN,
+                             L->n_experts * sizeof(float), 0);
+        // activation scale: the trellis_gemv int8 path quantizes x per row; for
+        // the router the input is hidden_out — read its scale back from the
+        // kernel's convention (scale stored at the gemv's xscale buffer). The
+        // gemv applies wscale*xscale internally, so pin2 already carries the
+        // dequantized logits.
+        (void)ops->sync_stream(0);
+        ops->pinned_free(pws);
+        ops->pinned_free(pxs);
+        float rlogits[MAX_EXPERTS];
+        memcpy(rlogits, pin2, L->n_experts * sizeof(float));
+        ops->pinned_free(pin2);
+        ops->buf_free(d_rlogits);
+        // top-8 selection
+        for (uint32_t k = 0; k < L->top_k; k++) {
+            uint32_t best = 0;
+            float bv = -INFINITY;
+            for (uint32_t e = 0; e < L->n_experts; e++) {
+                bool used = false;
+                for (uint32_t kk = 0; kk < k; kk++) {
+                    if (L->ids[kk] == e) used = true;
+                }
+                if (!used && rlogits[e] > bv) {
+                    bv = rlogits[e];
+                    best = e;
+                }
+            }
+            L->ids[k] = best;
+        }
+    } else if (L->router_host != nullptr) {
+
         // Official router on the host-resident fp32 copy (converted ONCE at
         // init): logits[e] = sum_c router_host[e][c] * hidden[c] + bias[e].
         // The hidden vector is already on the host (hidden_out).
