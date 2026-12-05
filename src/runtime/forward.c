@@ -497,7 +497,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         ops->pinned_free(pv);
         fw->kv_len[layer]++;
 
-        touka_buf_t d_attn = fw->scratch_moe;
+        touka_buf_t d_attn = fw->scratch_attn; // QDIM floats (24 heads x 128)
         st = ops->attn_k8v4_gqa3(d_attn, d_q, fw->kv_k[layer], fw->kv_v[layer],
                                  KV_HEADS, HEAD_DIM, fw->kv_len[layer], 1024u, true, 0);
         if (st != TOUKA_OK) {
