@@ -157,6 +157,20 @@ prefill_tok_per_sec / load_ms / requests。
 **下一步（TPS 12.6 → 40+）**：router 移到 device（消 host 28 MFLOP/token）、
 层内 hidden 传输合并、lm_head 转换后走 GPU。
 
+### 7c. device glue 链完成后（deploy: 2026-12-05）
+
+三层修复后实测：
+1. device router（DP4A GEMV 替代 host FMA）
+2. device RMSNorm / top-8 / residual kernel（消每层 4 次 sync）
+3. hidden 常驻 device（48 层零 H2D/D2H，token 循环仅首尾各一次）
+
+| 口径 | ms/token | TPS |
+|---|---|---|
+| 真实 forward（**修复后**） | **23.5–24.3** | **41.1–42.6** |
+
+**3.3× 提升**，达到 charter 45 tok/s 的 ~94%。剩余正确性工作：lm_head 转换
+（当前 passthrough，输出无语义 token）、MoE 冷专家分页、端到端 golden 对拍。
+
 ## 8. 解读
 
 - **decode 是内存受限**：DP4A GEMV 的 245.7 GB/s 已是 T4 峰值（~320 GB/s）的 77%，

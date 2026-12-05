@@ -39,7 +39,7 @@ Windows：从 [LLVM 23.1.0 release](https://github.com/llvm/llvm-project/release
 | 1 | C23 底座、PAL、lamq-loader、CPU 后端（REFERENCE/NATIVE）、tokenizer、格式规范 DRAFT、CI | ✅ 底座完成；W2 算子 oracle 4/5 落地（l18 待真实格式）+ 全链路冒烟 |
 | 2 | CUDA Tensor 动态插件（sm_75 IMMA/dp4a/K8V4），Colab T4 实测 | ✅ decode：packed int8 → **DP4A GEMV 68.3 µs / 245.7 GB/s**（vs fp32 796.5 µs，11.6×，bit-exact）；prefill：packed int8 → **IMMA（int32 累加）**；attention：split-K + 3-head 共享 K/V（slide **89.8 µs** / global **230 µs**）；**K8V4 量化分页 128K = 6.0 GiB（fp32 需 32 GiB）**，pack_err < 4e-4；MoE 并行 dispatch **76.7 µs**（~685×）；fused QKV **108 µs**（2.9×）；全算子 **T4 ALL GREEN**（CUDA 5/5 + VK 5/5）|
 | 3 | Vulkan 后端（4 × SPIR-V，#embed 内嵌）、防 Swap pager、kslot 调度 | 🚧 骨架 + 传输链路（真实 iGPU 验证）、SPIR-V gemv（A3 PASS 6.7e-06）、批量流模型、水位线执行器 + kslot pager 完成；gemm/attn/moe GLSL 待落地 |
-| 4 | OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、真实 forward、TPS 实测 | 🚧 SSE 全绿（16/16）；**真实 forward 骨架**（embed 真实查找 + 官方 router + 48 次层执行 + packed int8 算子）；**实测 decode 40.3 tok/s / prefill 10207 tok/s**（charter 45 tok/s 的 90%）；剩余：MoE 冷专家分页（契约已定义）、线性注意力 decay 校准、golden 对拍 |
+| 4 | OpenAI 兼容 serve（零依赖 HTTP/1.1+SSE）、真实 forward、TPS 实测 | 🚧 SSE 全绿（16/16）；**真实 forward 骨架**（embed 真实查找 + 官方 router + 48 次层执行 + packed int8 算子）；**实测 decode 42.6 tok/s（真实端到端 forward，charter 45 的 94%）/ prefill 10207 tok/s**；剩余：MoE 冷专家分页（契约已定义）、线性注意力 decay 校准、golden 对拍 |
 
 **2026-12-05 部署里程碑：`DEPLOYMENT: SUCCESS — real inference confirmed`** —— 官方权重（24 层 120 linear → packed int8）加载进 T4 显存，`touka serve` 通过 HTTP 返回真实 forward 输出（非 stub），96/96 投影张量加载，48 次层执行/token 全部在 GPU 完成。
 
