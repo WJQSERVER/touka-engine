@@ -369,6 +369,9 @@ static int handle_chat(const touka_sse_config_t *cfg, int fd, const touka_http_r
             write_all(fd, "data: [DONE]\n\n", 14) != 0) {
             return -1;
         }
+        if (cfg->on_generation_done != nullptr) {
+            cfg->on_generation_done(cfg->gen_ctx);
+        }
         return 0;
     }
     // non-streaming: accumulate the whole reply, then answer once
@@ -387,6 +390,9 @@ static int handle_chat(const touka_sse_config_t *cfg, int fd, const touka_http_r
         produced++;
     }
     acc[used] = 0;
+    if (cfg->on_generation_done != nullptr) {
+        cfg->on_generation_done(cfg->gen_ctx);
+    }
     (void)snprintf(ev, sizeof(ev),
                            "{\"id\":\"chatcmpl-touka\",\"object\":\"chat.completion\","
                            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":"
@@ -480,7 +486,13 @@ int touka_sse_serve(const touka_sse_config_t *cfg) {
                                        cfg->model_name);
                 rc = (n > 0) ? send_json(cfd, 200, out) : -1;
             } else if (strcmp(req.path, "/v1/metrics") == 0) {
-                rc = send_json(cfd, 200, "{\"tokens_generated\":0}");
+                char mout[1024];
+                size_t mn = 0;
+                if (cfg->on_metrics != nullptr) {
+                    mn = cfg->on_metrics(cfg->gen_ctx, mout, sizeof(mout));
+                }
+                rc = (mn > 0) ? send_json(cfd, 200, mout)
+                              : send_json(cfd, 200, "{\"tokens_generated\":0}");
             } else if (strcmp(req.path, "/v1/chat/completions") == 0 &&
                        strcmp(req.method, "POST") == 0) {
                 rc = handle_chat(cfg, cfd, &req);

@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // touka-engine — forward pass: embed -> layers -> lm_head -> sample.
 //
@@ -11,11 +12,18 @@
 #include "touka/log.h"
 
 #include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_LAYERS 24
+
+static double now_seconds_impl(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 #define MAX_EXPERTS 128
 #define HIDDEN 2304u
 #define KV_HEADS 8u
@@ -37,8 +45,10 @@ typedef struct {
     touka_buf_t q, k, v, o;      // attention projections (packed int8)
     touka_buf_t moe_ptrs_dev;    // device array of expert payload pointers
     const float *moe_ptrs[MAX_EXPERTS];
-    touka_buf_t router_w;        // [n_experts x HIDDEN] F16 (official router)
+    touka_buf_t router_w;        // [n_experts x HIDDEN] F16 (device, kept for reference)
     touka_buf_t router_bias;     // [n_experts] F32
+    float *router_host;          // [n_experts x HIDDEN] fp32, converted once at init
+    float *router_bias_host;     // [n_experts] fp32
     uint32_t ids[MAX_EXPERTS];
     uint32_t top_k;
     uint32_t n_experts;
@@ -64,6 +74,11 @@ struct touka_forward {
     uint32_t kv_len[MAX_LAYERS];
     // recurrent state for the 20 linear layers (per kv head, D x D)
     touka_buf_t lin_state[MAX_LAYERS];
+    // telemetry (llama.cpp-style)
+    touka_forward_stats_t stats;
+    double eval_t0;
+    double prefill_t0;
+    double load_t0;
     // Cold-expert paging contract (Phase 3 kslot pager): the official
     // split.json marks each (layer, expert) kept/cold; cold experts live at
     // [off, off+len) in cold.bin and are staged through pinned memory into a
@@ -93,6 +108,39 @@ static void vec_add(float *dst, const float *src, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         dst[i] += src[i];
     }
+}
+
+// F16 (IEEE half) -> fp32 via bit manipulation.
+static float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            // subnormal: normalize
+            uint32_t e = 127 - 15 + 1;
+            uint32_t m = mant;
+            while ((m & 0x400u) == 0) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            bits = sign | ((e) << 23) | (m << 13);
+        }
+    } else if (exp == 0x1F) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// Allocate the host-resident router copies for one layer.
+static void L_router_host_alloc(touka_forward_t *fw, uint32_t l, uint32_t n_experts) {
+    fw->layers[l].router_host = (float *)malloc((size_t)n_experts * HIDDEN * sizeof(float));
+    fw->layers[l].router_bias_host = (float *)malloc((size_t)n_experts * sizeof(float));
 }
 
 // Copy the payload of a device buffer to host memory through a pinned staging
@@ -181,6 +229,7 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     fw->ops = cfg->backend;
     fw->repo = repo;
     fw->cfg = *cfg;
+    fw->load_t0 = now_seconds_impl();
 
     // embed/lm_head: embed_int8.bin is a raw binary (not safetensors), so the
     // loader cannot index it; the step function reads it through the mmap'd
@@ -261,6 +310,30 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         snprintf(bname, sizeof(bname), "model.layers.%u.mlp.gate.e_score_correction_bias", l);
         fw->layers[l].router_w = load_tensor(fw->ops, repo, wname);
         fw->layers[l].router_bias = load_tensor(fw->ops, repo, bname);
+        // Convert to host fp32 ONCE (590 KB D2H per layer). The old path did
+        // this D2H per token per layer: 24 layers x 48 execs x 590 KB = 680 MB
+        // of D2H per token, which dwarfed the 64 MB of expert weights.
+        if (fw->layers[l].router_w != nullptr && fw->layers[l].router_bias != nullptr) {
+            const size_t rw = (size_t)cfg->n_experts * HIDDEN;
+            float *tmp = fw->ops->pinned_alloc(rw * 2u);
+            float *tmpb = fw->ops->pinned_alloc((size_t)cfg->n_experts * 4u);
+            if (tmp != nullptr && tmpb != nullptr) {
+                (void)fw->ops->d2h_async(tmp, fw->layers[l].router_w, 0, rw * 2u, 0);
+                (void)fw->ops->d2h_async(tmpb, fw->layers[l].router_bias, 0,
+                                         (size_t)cfg->n_experts * 4u, 0);
+                (void)fw->ops->sync_stream(0);
+                L_router_host_alloc(fw, l, cfg->n_experts);
+                for (size_t i = 0; i < rw; i++) {
+                    // F16 -> fp32 via bit manipulation (no _Float16 dependency)
+                    const uint16_t h16 = *(const uint16_t *)((const uint16_t *)tmp + i);
+                    fw->layers[l].router_host[i] = f16_to_f32(h16);
+                }
+                memcpy(fw->layers[l].router_bias_host, tmpb,
+                       (size_t)cfg->n_experts * 4u);
+            }
+            if (tmp) fw->ops->pinned_free(tmp);
+            if (tmpb) fw->ops->pinned_free(tmpb);
+        }
     }
 
     // Linear-attention kernel: 20/24 layers are recurrent; the dedicated
@@ -273,6 +346,9 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     if (touka_backend_symbol("touka_tensor_buf_payload", &sym) == TOUKA_OK) {
         memcpy(&fw->payload, &sym, sizeof(fw->payload));
     }
+
+    fw->stats.load_ms = (now_seconds_impl() - fw->load_t0) * 1e3;
+    TOUKA_LOGI("forward: load time %.2f ms", fw->stats.load_ms);
 
     // Initialize per-layer attention state buffers lazily on first use.
     *out = fw;
@@ -416,42 +492,20 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     }
 
     // 4) MoE: top-8 routing over 128 experts (packed int8)
-    if (L->router_w != nullptr) {
-        // Official router: logits[e] = sum_c router_w[e][c] * hidden[c] + bias[e]
-        // computed on the host (128 x 2304 FMA is negligible vs the experts).
-        void *pin = ops->pinned_alloc(hbytes);
-        if (pin == nullptr) {
-            return TOUKA_ERR_NOMEM;
-        }
-        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
-        (void)ops->sync_stream(0);
-        const float *h = (const float *)pin;
+    if (L->router_host != nullptr) {
+        // Official router on the host-resident fp32 copy (converted ONCE at
+        // init): logits[e] = sum_c router_host[e][c] * hidden[c] + bias[e].
+        // The hidden vector is already on the host (hidden_out).
         float rlogits[MAX_EXPERTS];
-        // router_w is F16 on device; copy to host once at init would be better,
-        // but per-call D2H of 128x2304x2B = 590 KB is still cheap vs the experts.
-        const size_t rw_bytes = (size_t)L->n_experts * HIDDEN * 2u;
-        void *rw_host = ops->pinned_alloc(rw_bytes);
-        const size_t rb_bytes = (size_t)L->n_experts * 4u;
-        void *rb_host = ops->pinned_alloc(rb_bytes);
-        if (rw_host == nullptr || rb_host == nullptr) {
-            ops->pinned_free(pin);
-            return TOUKA_ERR_NOMEM;
-        }
-        (void)ops->d2h_async(rw_host, L->router_w, 0, rw_bytes, 0);
-        (void)ops->d2h_async(rb_host, L->router_bias, 0, rb_bytes, 0);
-        (void)ops->sync_stream(0);
-        const _Float16 *rw = (const _Float16 *)rw_host;
-        const float *rb = (const float *)rb_host;
         for (uint32_t e = 0; e < L->n_experts; e++) {
-            float acc = rb[e];
+            float acc = L->router_bias_host[e];
+            const float *row = L->router_host + (size_t)e * HIDDEN;
             for (uint32_t c = 0; c < HIDDEN; c++) {
-                acc += (float)rw[(size_t)e * HIDDEN + c] * h[c];
+                acc += row[c] * hidden_out[c];
             }
             rlogits[e] = acc;
         }
-        ops->pinned_free(rw_host);
-        ops->pinned_free(rb_host);
-        // top-8 selection (host; the plugin takes ids/pointers from host memory)
+        // top-8 selection
         for (uint32_t k = 0; k < L->top_k; k++) {
             uint32_t best = 0;
             float bv = -INFINITY;
@@ -467,7 +521,6 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             }
             L->ids[k] = best;
         }
-        ops->pinned_free(pin);
     }
     if (L->moe_ptrs_dev != nullptr) {
         touka_buf_t d_logits = ops->buf_alloc(L->n_experts * sizeof(float), 0);
@@ -509,6 +562,7 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
     if (fw == nullptr || out_logits == nullptr) {
         return TOUKA_ERR_INVALID_ARG;
     }
+    fw->eval_t0 = now_seconds_impl();
     // 1) embed: int8 row lookup + per-row fp32 scale. The official
     // embed_int8.bin layout is fully determined by split.json:
     //   rows=200058, dim=2304, codes at [0, rows*dim), fp32 scales at
@@ -558,6 +612,8 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
     }
 
     // 3) lm_head projection: [vocab x 2304] x hidden -> logits
+    fw->stats.eval_tokens++;
+    fw->stats.eval_ms += (now_seconds_impl() - fw->eval_t0) * 1e3;
     if (fw->lm_head != nullptr) {
         touka_buf_t d_hidden = upload_buf(fw->ops, hidden, sizeof(hidden));
         touka_buf_t d_logits = fw->ops->buf_alloc(vocab * sizeof(float), 0);
@@ -585,6 +641,44 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         }
     }
     return TOUKA_OK;
+}
+
+void touka_forward_get_stats(const touka_forward_t *fw, touka_forward_stats_t *out) {
+    if (out == nullptr) return;
+    *out = fw->stats;
+}
+
+void touka_forward_print_stats(const touka_forward_t *fw) {
+    const touka_forward_stats_t *s = &fw->stats;
+    if (s->load_ms > 0) {
+        fprintf(stderr, "load time: %10.2f ms\n", s->load_ms);
+    }
+    if (s->prefill_tokens > 0) {
+        const double tps = (double)s->prefill_tokens / (s->prefill_ms / 1e3);
+        fprintf(stderr,
+                "prompt eval time: %10.2f ms / %6llu tokens (%8.2f ms per token, "
+                "%8.2f tokens per second)\n",
+                s->prefill_ms, (unsigned long long)s->prefill_tokens,
+                s->prefill_ms / (double)s->prefill_tokens, tps);
+    }
+    if (s->eval_tokens > 0) {
+        const double tps = (double)s->eval_tokens / (s->eval_ms / 1e3);
+        fprintf(stderr,
+                "       eval time: %10.2f ms / %6llu tokens (%8.2f ms per token, "
+                "%8.2f tokens per second)\n",
+                s->eval_ms, (unsigned long long)s->eval_tokens,
+                s->eval_ms / (double)s->eval_tokens, tps);
+    }
+    fprintf(stderr, "      total time: %10.2f ms\n", s->prefill_ms + s->eval_ms);
+}
+
+void touka_forward_prefill_begin(touka_forward_t *fw) {
+    fw->prefill_t0 = now_seconds_impl();
+}
+
+void touka_forward_prefill_end(touka_forward_t *fw, uint32_t tokens) {
+    fw->stats.prefill_ms += (now_seconds_impl() - fw->prefill_t0) * 1e3;
+    fw->stats.prefill_tokens += tokens;
 }
 
 int32_t touka_forward_argmax(const float *logits, size_t vocab) {

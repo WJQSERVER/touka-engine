@@ -51,11 +51,18 @@ typedef struct touka_http_resp {
 // or 0 at end of stream. `ctx` is the server's generation context.
 typedef size_t (*touka_token_fn)(void *ctx, char *out, size_t cap);
 
+// Called when a generation stream finishes (llama.cpp-style stats print).
+typedef void (*touka_gen_done_fn)(void *ctx);
+// Fills out with a JSON telemetry body; returns bytes written (0 = skip).
+typedef size_t (*touka_metrics_fn)(void *ctx, char *out, size_t cap);
+
 typedef struct {
     uint16_t port;
     const char *model_name;
     void *gen_ctx;
     touka_token_fn next_token;
+    touka_gen_done_fn on_generation_done; // optional, called at stream end
+    touka_metrics_fn on_metrics;          // optional, serves /v1/metrics
 } touka_sse_config_t;
 
 // Blocking serve loop; returns when the socket cannot be bound or on

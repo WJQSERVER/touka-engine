@@ -46,6 +46,26 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
 // Greedy argmax over logits; returns the token id.
 int32_t touka_forward_argmax(const float *logits, size_t vocab);
 
+// ---- telemetry (llama.cpp-style timing) -------------------------------------
+typedef struct {
+    double load_ms;          // weight load time
+    uint64_t eval_tokens;    // decode tokens generated
+    double eval_ms;          // total decode time
+    uint64_t prefill_tokens; // prefill tokens processed
+    double prefill_ms;       // total prefill time
+} touka_forward_stats_t;
+
+// Snapshot of the current counters (llama.cpp-style:
+// "eval time: X ms / N tokens (Y ms per token, Z tokens per second)").
+void touka_forward_get_stats(const touka_forward_t *fw, touka_forward_stats_t *out);
+
+// Print a llama.cpp-style timing block to stderr.
+void touka_forward_print_stats(const touka_forward_t *fw);
+
+// Mark the start of a prefill batch / reset prefill timers.
+void touka_forward_prefill_begin(touka_forward_t *fw);
+void touka_forward_prefill_end(touka_forward_t *fw, uint32_t tokens);
+
 #ifdef __cplusplus
 }
 #endif

@@ -32,7 +32,41 @@ typedef struct {
     int32_t last_token;
     size_t vocab;
     touka_tok_bpe_t *tk; // null -> emit [id]
+    touka_forward_stats_t stats; // last snapshot for /v1/metrics
+    uint64_t requests;
 } gen_ctx_t;
+
+// llama.cpp-style timing block after each generation ends.
+static void gen_on_done(void *ctx) {
+    gen_ctx_t *g = (gen_ctx_t *)ctx;
+    if (g->fw != nullptr) {
+        touka_forward_get_stats(g->fw, &g->stats);
+        touka_forward_print_stats(g->fw);
+    }
+}
+
+// /v1/metrics body: JSON snapshot of the counters.
+static size_t gen_on_metrics(void *ctx, char *out, size_t cap) {
+    gen_ctx_t *g = (gen_ctx_t *)ctx;
+    touka_forward_stats_t st;
+    memset(&st, 0, sizeof(st));
+    if (g->fw != nullptr) {
+        touka_forward_get_stats(g->fw, &st);
+    }
+    const double eval_tps = st.eval_ms > 0
+        ? (double)st.eval_tokens / (st.eval_ms / 1e3) : 0.0;
+    const double pre_tps = st.prefill_ms > 0
+        ? (double)st.prefill_tokens / (st.prefill_ms / 1e3) : 0.0;
+    const int n = snprintf(out, cap,
+        "{\"tokens_generated\":%llu,\"eval_ms\":%.2f,"
+        "\"eval_tok_per_sec\":%.2f,\"prefill_tokens\":%llu,"
+        "\"prefill_ms\":%.2f,\"prefill_tok_per_sec\":%.2f,"
+        "\"load_ms\":%.2f,\"requests\":%llu}",
+        (unsigned long long)st.eval_tokens, st.eval_ms, eval_tps,
+        (unsigned long long)st.prefill_tokens, st.prefill_ms, pre_tps,
+        st.load_ms, (unsigned long long)g->requests);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
 
 static size_t real_next_token(void *ctx, char *out, size_t cap) {
     gen_ctx_t *g = (gen_ctx_t *)ctx;
@@ -123,6 +157,8 @@ int touka_cmd_serve(int argc, char **argv) {
             gctx.last_token = 1;
             cfg.gen_ctx = &gctx;
             cfg.next_token = real_next_token;
+            cfg.on_generation_done = gen_on_done;
+            cfg.on_metrics = gen_on_metrics;
             TOUKA_LOGI("serve: real generator wired (repo=%s)", model_dir);
         } else {
             TOUKA_LOGW("serve: forward init failed, falling back to stub");
