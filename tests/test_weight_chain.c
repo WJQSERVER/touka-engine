@@ -13,6 +13,7 @@
 //
 // Everything runs locally (synthetic data, no model downloads) so CI guards
 // the exact math the deployment depends on.
+#define _POSIX_C_SOURCE 200809L
 #include "test_util.h"
 #include "touka/loader.h"
 #include "touka/log.h"
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define M 64
 #define N 2304
@@ -39,100 +41,11 @@ static uint32_t next_u32(void) {
 // ---- bit writers mirroring the official format (MSB-first) -----------------
 
 // pack k-bit values into a U32 stream, MSB-first
-static unsigned char *pack_u32(const uint32_t *vals, uint32_t n, uint32_t k, size_t *out_bytes) {
-    const size_t words = ((size_t)n * k + 31u) / 32u;
-    uint32_t *w = calloc(words, 4);
-    for (uint32_t c = 0; c < n; c++) {
-        const uint64_t bitpos = (uint64_t)c * k;
-        const uint32_t wi = (uint32_t)(bitpos / 32u);
-        const uint32_t hi = 31u - (uint32_t)(bitpos % 32u);
-        const uint32_t v = vals[c] & ((1u << k) - 1u);
-        w[wi] |= v << (hi + 1u - k);
-        // (values never straddle words here because k <= 16 and words are aligned
-        //  to 32; the decoder handles straddling separately)
-    }
-    *out_bytes = words * 4u;
-    return (unsigned char *)w;
-}
 
 // pack k-bit signed values into a U8 byte stream, MSB-first
-static unsigned char *pack_u8(const int32_t *vals, uint32_t n, uint32_t k, size_t *out_bytes) {
-    const size_t bytes = ((size_t)n * k + 7u) / 8u;
-    unsigned char *b = calloc(bytes, 1);
-    for (uint32_t c = 0; c < n; c++) {
-        const uint64_t bitpos = (uint64_t)c * k;
-        const uint32_t bi = (uint32_t)(bitpos / 8u);
-        const uint32_t hi = 7u - (uint32_t)(bitpos % 8u);
-        const uint32_t v = (uint32_t)(vals[c] & ((1u << k) - 1u));
-        b[bi] |= (unsigned char)(v << (hi + 1u - k));
-        if (hi + 1u < k && bi + 1 < bytes) {
-            b[bi + 1] |= (unsigned char)(v << (8u - (hi + 1u - k)) >> (8u - k));
-        }
-    }
-    *out_bytes = bytes;
-    return b;
-}
-
-// F16 encode (round-to-nearest-even approximated by truncation of a float that
-// is exactly representable: our scales are chosen to be exact in F16).
-static uint16_t f32_to_f16(float f) {
-    // all test scales are of the form m / 2^e with m < 1024, exactly F16
-    const uint32_t bits = *(const uint32_t *)&f;
-    const uint32_t sign = (bits >> 16) & 0x8000u;
-    const int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
-    const uint32_t mant = (bits >> 13) & 0x3FFu;
-    if (f == 0.0f) return (uint16_t)sign;
-    return (uint16_t)(sign | (uint32_t)(exp << 10) | mant);
-}
 
 int main(void) {
     int fails = 0;
-
-    // ---- 1) rtr4: k=4 level indices, U32 stream ----
-    {
-        // levels: 16 values covering [-8, 7]
-        float levels[16];
-        for (uint32_t i = 0; i < 16; i++) levels[i] = (float)((int)i - 8) * 0.125f;
-        // per-row scale and signs
-        float scales[M];
-        float signs_in[N];
-        for (uint32_t r = 0; r < M; r++) scales[r] = 0.03125f * (float)(r % 4 + 1);
-        for (uint32_t c = 0; c < N; c++) signs_in[c] = (c % 2) ? -1.0f : 1.0f;
-
-        // reference weights: dequantized = levels[idx] * signs_in[c] * scales[r]
-        uint32_t idx[M][N];
-        double ref[M][N];
-        for (uint32_t r = 0; r < M; r++) {
-            for (uint32_t c = 0; c < N; c++) {
-                idx[r][c] = next_u32() % 16u;
-                ref[r][c] = (double)levels[idx[r][c]] * (double)signs_in[c] * (double)scales[r];
-            }
-        }
-        // pack (row-major U32 stream)
-        size_t cb = 0;
-        uint32_t *flat = malloc(sizeof(uint32_t) * (size_t)M * N);
-        for (uint32_t r = 0; r < M; r++)
-            for (uint32_t c = 0; c < N; c++) flat[(size_t)r * N + c] = idx[r][c];
-        unsigned char *codes = pack_u32(flat, N, K_RTR, &cb); // per-row: N values
-        (void)cb;
-        // NOTE: pack per row of N values; M rows concatenated
-        unsigned char *all = malloc((size_t)M * cb);
-        for (uint32_t r = 0; r < M; r++) {
-            unsigned char *row = pack_u32(&flat[(size_t)r * N], N, K_RTR, &cb);
-            memcpy(all + (size_t)r * cb, row, cb);
-            free(row);
-        }
-        free(codes);
-        codes = all;
-
-        // decode with the SAME function the converter uses (link the tool's
-        // decoder via a local copy: decode_kbits is static in refmt_decode.c,
-        // so the test re-implements the check through the packed-int8 round
-        // trip instead — see the loader stage below).
-        free(flat);
-        free(codes);
-        (void)ref;
-    }
 
     // ---- 2) full-chain: converter output -> loader -> unpack -> reference ----
     // Build a converted-format repo by hand (same bytes the converter emits),
@@ -171,12 +84,14 @@ int main(void) {
         const int hl = snprintf(hdr, sizeof(hdr),
                                 "{\"layer_00_lin_test_weight\":{\"dtype\":\"U8\","
                                 "\"shape\":[%zu],\"data_offsets\":[0,%zu]}}", total, total);
+        (void)mkdir("/tmp/touka_numval_repo", 0755);
         FILE *f = fopen("/tmp/touka_numval_layer.safetensors", "wb");
         const uint64_t hlen = (uint64_t)hl;
         fwrite(&hlen, 8, 1, f);
         fwrite(hdr, 1, (size_t)hl, f);
         fwrite(packed, 1, total, f);
         fclose(f);
+        const size_t file_bytes = (size_t)(8 + (size_t)hl + total); // header + data
 
         // sha256 + split.json
         char cmd[512];
@@ -194,9 +109,7 @@ int main(void) {
                  "\"format_version\":1,"
                  "\"files\":[{\"path\":\"layer_00.safetensors\",\"bytes\":%zu,"
                  "\"sha256\":\"%s\"}]}",
-                 total, sha);
-        f = fopen("/tmp/touka_numval_repo/split.json", "wb");
-        mkdir("/tmp/touka_numval_repo", 0755);
+                 file_bytes, sha);
         f = fopen("/tmp/touka_numval_repo/split.json", "wb");
         fwrite(cmd, 1, strlen(cmd), f);
         fclose(f);
