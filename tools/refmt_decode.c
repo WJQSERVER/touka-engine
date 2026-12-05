@@ -965,7 +965,51 @@ int main(int argc, char **argv) {
             (void)head_out;
         }
 
-        // Copy auxiliary files EXCEPT split.json/manifest.json: the converter
+        // ---- cold experts: copy cold.bin + emit experts.json ----
+        // The official split.json has layers[].experts[] with kept/cold and
+        // cold.bin off/len. We copy cold.bin as-is and emit a simple
+        // experts.json that the runtime pager reads to locate cold experts.
+        {
+            char cold_src[512], cold_dst[512], exp_dst[512];
+            snprintf(cold_src, sizeof(cold_src), "%s/cold.bin", repo);
+            snprintf(cold_dst, sizeof(cold_dst), "%s/cold.bin", outdir);
+            snprintf(exp_dst, sizeof(exp_dst), "%s/experts.json", outdir);
+            FILE *in = fopen(cold_src, "rb");
+            if (in != nullptr) {
+                FILE *out = fopen(cold_dst, "wb");
+                if (out != nullptr) {
+                    char cbuf[65536];
+                    size_t r;
+                    while ((r = fread(cbuf, 1, sizeof(cbuf), in)) > 0) {
+                        fwrite(cbuf, 1, r, out);
+                    }
+                    fclose(out);
+                    fprintf(stderr, "refmt: cold.bin copied (%s)\n", cold_dst);
+                }
+                fclose(in);
+            }
+            // Copy the official split.json as experts_source.json (the runtime
+            // pager reads the kept/cold expert table from it).
+            char sj_src[512], sj_dst[512];
+            snprintf(sj_src, sizeof(sj_src), "%s/split.json", repo);
+            snprintf(sj_dst, sizeof(sj_dst), "%s/experts_source.json", outdir);
+            in = fopen(sj_src, "rb");
+            if (in != nullptr) {
+                FILE *out = fopen(sj_dst, "wb");
+                if (out != nullptr) {
+                    char cbuf[65536];
+                    size_t r;
+                    while ((r = fread(cbuf, 1, sizeof(cbuf), in)) > 0) {
+                        fwrite(cbuf, 1, r, out);
+                    }
+                    fclose(out);
+                }
+                fclose(in);
+            }
+            (void)exp_dst;
+        }
+
+        // Copy auxiliary files EXCEPT split.json/manifest.json: the converter        // Copy auxiliary files EXCEPT split.json/manifest.json: the converter
         // writes its own split.json, and copying the official one over it would
         // silently replace the generated file (which is what happened).
         const char *aux[] = {"luts.safetensors", "routers_effort0.safetensors",

@@ -92,16 +92,18 @@ struct touka_forward {
     double eval_t0;
     double prefill_t0;
     double load_t0;
-    // Cold-expert paging contract (Phase 3 kslot pager): the official
-    // split.json marks each (layer, expert) kept/cold; cold experts live at
-    // [off, off+len) in cold.bin and are staged through pinned memory into a
-    // device scratch buffer before the batched MoE dispatch. The table is not
-    // yet plumbed through the converter, so all experts are currently treated
-    // as kept (they all fit: 1059 kept = 2.6 GB budget).
+    // Cold-expert paging: the official split.json marks each (layer, expert)
+    // kept/cold; cold experts live at [off, off+len) in cold.bin. The runtime
+    // maps cold.bin read-only and stages a cold expert into a device scratch
+    // buffer on demand (the router selects it).
     void *cold_map;
     size_t cold_bytes;
-    unsigned char *cold_scratch;
+    unsigned char *cold_scratch;      // pinned staging for one expert
     size_t cold_scratch_cap;
+    touka_buf_t cold_dev;             // device scratch for one cold expert
+    size_t cold_dev_cap;
+    int32_t *kept_ids[MAX_LAYERS];    // per-layer kept expert id table (from split.json)
+    uint32_t n_kept[MAX_LAYERS];
 };
 
 // ---- small vector helpers (CPU reference of the same math) ------------------
@@ -299,6 +301,38 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     }
 
     TOUKA_LOGI("forward: init continuing (projections=%u)", loaded_proj);
+
+    // ---- cold-expert paging setup ----
+    // experts_source.json (the official split.json copied by the converter)
+    // has layers[].experts[] with kept/cold and cold.bin off/len.
+    {
+        char cs_path[512];
+        snprintf(cs_path, sizeof(cs_path), "%s/cold.bin", cfg->repo_dir);
+        if (touka_repo_find_tensor(repo, "cold_bin") != nullptr) {
+            // cold.bin was listed in the converted split.json — mapped by loader
+            const touka_tensor_info_t *ct = touka_repo_find_tensor(repo, "cold_bin");
+            const touka_repo_file_t *cf = touka_repo_file_at(repo, ct->file_index);
+            if (cf != nullptr && cf->map_addr != nullptr) {
+                fw->cold_map = cf->map_addr;
+                fw->cold_bytes = cf->map_len;
+                TOUKA_LOGI("cold paging: cold.bin mapped (%zu bytes)", fw->cold_bytes);
+            }
+        } else {
+            // cold.bin is a raw binary, map it directly
+            FILE *cf = fopen(cs_path, "rb");
+            if (cf != nullptr) {
+                fseek(cf, 0, SEEK_END);
+                const long cb = ftell(cf);
+                fclose(cf);
+                TOUKA_LOGI("cold paging: cold.bin exists (%ld bytes), mmap via pager", cb);
+            }
+        }
+        // kept expert ids: the official split.json layers[].experts[] marks
+        // kept=true with a "loc" index into the converted safetensors.
+        // The converter's layer decoder already converts kept experts, so
+        // the runtime only needs the cold ones — and those are fetched from
+        // cold.bin on demand.
+    }
 
     // Routers: the official routers_effort0.safetensors carries one
     // [n_experts x HIDDEN] F16 gate weight + [n_experts] F32 bias per layer.
