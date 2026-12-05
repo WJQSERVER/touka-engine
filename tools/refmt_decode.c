@@ -600,6 +600,149 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
     return (int)nouts;
 }
 
+// Head decoder: head_packed.safetensors carries the lm_head as 8 stacked
+// levels (b0..b7), each a k-bit quantized [rows x 2304] matrix with its own
+// levels/scales/signs. head_meta.json lists them in order. The full lm_head
+// is the vertical concatenation: [sum(rows) x 2304].
+//
+// We decode each level, requantize to touka packed int8 (per-row scales),
+// concatenate, and emit a single lm_head safetensors (1-D U8, converter
+// format) that the runtime's trellis_gemv can consume directly.
+int refmt_head_decode(const char *st_path, const char *meta_path,
+                      const char *out_safetensors) {
+    // --- read head_meta.json (array of {kb, opt, rows, k}) ---
+    FILE *mf = fopen(meta_path, "rb");
+    if (mf == nullptr) {
+        return -1;
+    }
+    fseek(mf, 0, SEEK_END);
+    const long msz = ftell(mf);
+    fseek(mf, 0, SEEK_SET);
+    char *meta = xmalloc((size_t)msz + 1);
+    if (fread(meta, 1, (size_t)msz, mf) != (size_t)msz) {
+        fclose(mf);
+        free(meta);
+        return -1;
+    }
+    meta[msz] = 0;
+    fclose(mf);
+
+    // parse array entries: [{"kb":0,"opt":"lm8","rows":1024,"k":8},...]
+    struct { uint32_t rows, k; char opt[16]; } levels[16];
+    uint32_t nlevels = 0;
+    const char *p = meta;
+    while ((p = strchr(p, '{')) != nullptr && nlevels < 16u) {
+        const char *end = strchr(p, '}');
+        if (end == nullptr) break;
+        const size_t len = (size_t)(end - p + 1);
+        char *ent = xmalloc(len + 1);
+        memcpy(ent, p, len);
+        ent[len] = 0;
+        char opt[16] = "";
+        uint64_t rows = 0, k = 0;
+        json_str_at(ent, "opt", opt, sizeof(opt));
+        json_uint_at(ent, "rows", &rows);
+        json_uint_at(ent, "k", &k);
+        if (rows > 0 && k > 0) {
+            levels[nlevels].rows = (uint32_t)rows;
+            levels[nlevels].k = (uint32_t)k;
+            snprintf(levels[nlevels].opt, sizeof(levels[nlevels].opt), "%s", opt);
+            nlevels++;
+        }
+        free(ent);
+        p = end + 1;
+    }
+    free(meta);
+    if (nlevels == 0) {
+        return -1;
+    }
+
+    st_file_t st;
+    st_load(&st, st_path);
+
+    // decode each level and accumulate the packed int8 rows
+    const uint32_t HIDDEN = 2304u;
+    uint32_t total_rows = 0;
+    for (uint32_t i = 0; i < nlevels; i++) total_rows += levels[i].rows;
+
+    // output: one big packed int8 buffer [64B hdr][total_rows*2304 codes][total_rows scales]
+    const size_t all_codes = (size_t)total_rows * HIDDEN;
+    const size_t out_total = PACK_HDR_BYTES + all_codes + (size_t)total_rows * 4u;
+    unsigned char *out_buf = xmalloc(out_total);
+    memset(out_buf, 0, out_total);
+    uint32_t *oh = (uint32_t *)out_buf;
+    oh[0] = PACK_MAGIC; oh[1] = 1u; oh[2] = 1u;
+    oh[3] = total_rows; oh[4] = HIDDEN;
+    oh[5] = PACK_HDR_BYTES;
+    oh[6] = (uint32_t)(PACK_HDR_BYTES + all_codes);
+    int8_t *oq = (int8_t *)(out_buf + PACK_HDR_BYTES);
+    float *osc = (float *)(out_buf + PACK_HDR_BYTES + all_codes);
+
+    uint32_t row_base = 0;
+    for (uint32_t i = 0; i < nlevels; i++) {
+        char codes_name[64], scales_name[64], signs_name[64], lv_name[64];
+        snprintf(codes_name, sizeof(codes_name), "b%u_codes", i);
+        snprintf(scales_name, sizeof(scales_name), "b%u_scales", i);
+        snprintf(signs_name, sizeof(signs_name), "b%u_signs_in", i);
+        snprintf(lv_name, sizeof(lv_name), "b%u_levels", i);
+        st_tensor_t tc, sc, lv, sin;
+        if (!st_tensor2(&st, codes_name, &tc) || !st_tensor2(&st, scales_name, &sc) ||
+            !st_tensor2(&st, lv_name, &lv)) {
+            fprintf(stderr, "refmt: head level %u missing tensors\\n", i);
+            continue;
+        }
+        const int have_sin = st_tensor2(&st, signs_name, &sin);
+        const float *sinp = have_sin ? (const float *)sin.data : nullptr;
+        const uint32_t rows = levels[i].rows;
+        const uint32_t k = levels[i].k;
+        const int is_u32 = (tc.is_u32 != 0);
+        float *W = xmalloc((size_t)rows * HIDDEN * 4u);
+        decode_kbits(tc.data, is_u32, (const float *)lv.data, sinp, nullptr,
+                     (const float *)sc.data, rows, HIDDEN, k, 1, W);
+        // requantize to int8 into the output at row_base
+        for (uint32_t r = 0; r < rows; r++) {
+            float amax = 0.0f;
+            const float *row = W + (size_t)r * HIDDEN;
+            for (uint32_t c = 0; c < HIDDEN; c++) {
+                const float v = fabsf(row[c]);
+                if (v > amax) amax = v;
+            }
+            const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
+            osc[row_base + r] = s;
+            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+            for (uint32_t c = 0; c < HIDDEN; c++) {
+                float v = row[c] * inv;
+                v = fminf(127.0f, fmaxf(-127.0f, rintf(v)));
+                oq[(size_t)(row_base + r) * HIDDEN + c] = (int8_t)v;
+            }
+        }
+        row_base += rows;
+        free(W);
+        fprintf(stderr, "refmt: head level %u (%s, %u rows, k=%u) decoded\\n", i,
+                levels[i].opt, rows, k);
+    }
+    free(st.base);
+
+    // write the output safetensors (1-D U8, converter format)
+    FILE *of = fopen(out_safetensors, "wb");
+    if (of == nullptr) {
+        free(out_buf);
+        return -1;
+    }
+    char *hdr = xmalloc(256);
+    const int hl = snprintf(hdr, 256,
+        "{\"lm_head_packed\":{\"dtype\":\"U8\",\"shape\":[%zu],"
+        "\"data_offsets\":[0,%zu]}}", out_total, out_total);
+    const uint64_t hlen64 = (uint64_t)hl;
+    fwrite(&hlen64, 8, 1, of);
+    fwrite(hdr, 1, (size_t)hl, of);
+    fwrite(out_buf, 1, out_total, of);
+    fclose(of);
+    free(hdr);
+    free(out_buf);
+    return (int)nlevels;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -786,6 +929,42 @@ int main(int argc, char **argv) {
         fclose(sj);
 
         // Copy the global metadata files the loader/pager will need later.
+        // ---- lm_head: head_packed.safetensors has b0..b7分级码本 ----
+        // head_meta.json maps kb -> (opt, rows, k). Each bN_codes is a U8/U32
+        // stream over `rows` outputs x HIDDEN dims, with bN_scales [rows] F16,
+        // bN_signs_in [HIDDEN] F16, bN_levels [2^k] F32.
+        // We decode each level and concatenate: final lm_head = [rows_total x
+        // HIDDEN] packed int8 (concatenated in kb order). The runtime's
+        // lm_head projection reads the concatenated tensor.
+        {
+            char head_meta_path[512], head_st_path[512], head_out[512];
+            snprintf(head_meta_path, sizeof(head_meta_path), "%s/head_meta.json", repo);
+            snprintf(head_st_path, sizeof(head_st_path), "%s/head_packed.safetensors", repo);
+            snprintf(head_out, sizeof(head_out), "%s/lm_head.safetensors", outdir);
+            // Reuse the layer decoder: head_meta.json has the same structure
+            // as layer meta (a list of linears, each with fmt/m/n/k/safe).
+            // head_meta.json is an ARRAY of kb entries though, so we need a
+            // different reader. Simplest: write a small worker here.
+            // (see refmt_head_decode below)
+            FILE *hm = fopen(head_meta_path, "rb");
+            if (hm == nullptr) {
+                fprintf(stderr, "refmt: head_meta.json not found (lm_head passthrough)\n");
+            } else {
+                fclose(hm);
+                // The head decoder lives in refmt_head_decode below.
+                extern int refmt_head_decode(const char *st_path, const char *meta_path,
+                                            const char *out_safetensors);
+                const int hn = refmt_head_decode(head_st_path, head_meta_path, head_out);
+                if (hn > 0) {
+                    fprintf(stderr, "refmt: lm_head decoded (%d kb levels)\n", hn);
+                    // append to split.json is handled by the caller (main) below
+                } else {
+                    fprintf(stderr, "refmt: head decode failed (lm_head passthrough)\n");
+                }
+            }
+            (void)head_out;
+        }
+
         // Copy auxiliary files EXCEPT split.json/manifest.json: the converter
         // writes its own split.json, and copying the official one over it would
         // silently replace the generated file (which is what happened).
