@@ -131,6 +131,32 @@ MoE 利用率提升到 50% 即可超越。
 注：prefill 数字仅含 q/k/v 投影；MoE prefill（专家×token 批量）与 attention
 prefill 未含，完整 prefill TPS 会更低，但投影部分证明 GEMM 不是 prefill 主瓶颈。
 
+## 7b. 端到端真实 forward TPS（deploy21，2026-12-05）
+
+`colab/deploy_test.py` 实机部署（官方权重 → converted → serve → HTTP 推理）：
+
+| 口径 | ms/token | TPS |
+|---|---|---|
+| bench 模拟（算子序列，无 host 层循环） | 24.8 | 40.3 |
+| **真实 forward**（deploy21 实测，llama.cpp 风格日志） | **79.6** | **12.6** |
+
+**差距 54.8 ms/tok（69%）的分解**：host 单核 router FMA（128×2304×2×48 层 =
+28 MFLOP/tok，Colab 2 vCPU ~14 ms）+ 每层 hidden D2H/H2D + RMSNorm/residual
+host 循环 + lm_head passthrough。
+
+**遥测日志**（llama.cpp 风格，deploy21 实测）：
+```
+load time:     303.88 ms
+       eval time:     955.47 ms /     12 tokens (   79.62 ms per token,    12.56 tokens per second)
+      total time:     955.47 ms
+```
+
+**`/v1/metrics` 遥测 API**（实时 JSON）：tokens_generated / eval_tok_per_sec /
+prefill_tok_per_sec / load_ms / requests。
+
+**下一步（TPS 12.6 → 40+）**：router 移到 device（消 host 28 MFLOP/token）、
+层内 hidden 传输合并、lm_head 转换后走 GPU。
+
 ## 8. 解读
 
 - **decode 是内存受限**：DP4A GEMV 的 245.7 GB/s 已是 T4 峰值（~320 GB/s）的 77%，
