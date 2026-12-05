@@ -80,12 +80,14 @@ static size_t real_next_token(void *ctx, char *out, size_t cap) {
     const touka_status_t st =
         touka_forward_step(g->fw, g->last_token, logits, g->vocab);
     if (st != TOUKA_OK) {
+        TOUKA_LOGE("generate: forward_step failed: %s", touka_status_str(st));
         free(logits);
         return 0;
     }
     const int32_t next = touka_forward_argmax(logits, g->vocab);
     free(logits);
     if (next < 0) {
+        TOUKA_LOGE("generate: argmax returned %d", (int)next);
         return 0;
     }
     g->last_token = next;

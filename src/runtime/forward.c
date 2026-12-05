@@ -651,10 +651,10 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         free(acc);
     }
 
-    // swap: d_hidden now holds the updated state; hand the scratch back
-    touka_buf_t t = fw->hidden_dev;
-    fw->hidden_dev = d_norm;
-    fw->scratch_norm = t;
+    // NOTE: no swap — d_hidden carries the full residual state (original +
+    // o_proj + norm/moe); the next layer's rmsnorm reads d_hidden and writes
+    // the scratch d_norm. Swapping would LOSE the original hidden contribution
+    // (d_norm only holds norm+moe, not the d_hidden residual).
     return TOUKA_OK;
 }
 
