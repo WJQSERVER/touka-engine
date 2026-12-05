@@ -81,6 +81,11 @@ struct touka_forward {
     uint32_t kv_len[MAX_LAYERS];
     // recurrent state for the 20 linear layers (per kv head, D x D)
     touka_buf_t lin_state[MAX_LAYERS];
+    // device scratch buffers (reused by every layer; allocated at init)
+    touka_buf_t scratch_norm, scratch_q, scratch_k, scratch_v, scratch_o, scratch_moe;
+    touka_buf_t scratch_rlogits, scratch_ids, scratch_w;
+    // persistent device hidden state (the token's hidden vector, GPU-resident)
+    touka_buf_t hidden_dev;
     // telemetry (llama.cpp-style)
     touka_forward_stats_t stats;
     double eval_t0;
@@ -111,11 +116,6 @@ static void vec_rmsnorm(const float *x, float *out, const float *w, uint32_t n) 
     }
 }
 
-static void vec_add(float *dst, const float *src, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) {
-        dst[i] += src[i];
-    }
-}
 
 // F16 (IEEE half) -> fp32 via bit manipulation.
 static float f16_to_f32(uint16_t h) {
@@ -144,24 +144,11 @@ static float f16_to_f32(uint16_t h) {
     return f;
 }
 
+
 // Allocate the host-resident router copies for one layer.
 static void L_router_host_alloc(touka_forward_t *fw, uint32_t l, uint32_t n_experts) {
     fw->layers[l].router_host = (float *)malloc((size_t)n_experts * HIDDEN * sizeof(float));
     fw->layers[l].router_bias_host = (float *)malloc((size_t)n_experts * sizeof(float));
-}
-
-// Copy the payload of a device buffer to host memory through a pinned staging
-// buffer (used to feed the attention kernel with the freshly computed k/v).
-static void *buf_payload_host(const touka_tensor_ops_t *ops, touka_buf_t b, size_t bytes) {
-    void *pin = ops->pinned_alloc(bytes);
-    if (pin == nullptr) {
-        return nullptr;
-    }
-    if (ops->d2h_async(pin, b, 0, bytes, 0) != TOUKA_OK || ops->sync_stream(0) != TOUKA_OK) {
-        ops->pinned_free(pin);
-        return nullptr;
-    }
-    return pin; // caller frees via ops->pinned_free
 }
 
 // ---------------------------------------------------------------------------
@@ -434,23 +421,22 @@ void touka_forward_free(touka_forward_t *fw) {
 
 // Real layer path: RMSNorm -> q/k/v projection -> attention -> out-proj ->
 // MoE -> residual. Weights are the official packed int8 tensors loaded at init.
+// Device-resident layer execution: d_hidden carries the token state in GPU
+// memory across ALL layers (zero H2D/D2H per layer — the old version did 48
+// uploads + 48 downloads per token, ~55 ms of sync latency on Colab's 2 vCPUs).
+// Scratch buffers (d_norm/q/k/v/o/moe) live in fw and are reused every layer.
 static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
-                                    const float *hidden_in, float *hidden_out) {
+                                    touka_buf_t d_hidden) {
     const touka_tensor_ops_t *ops = fw->ops;
     layer_weights_t *L = &fw->layers[layer];
     const size_t hbytes = HIDDEN * sizeof(float);
+    touka_buf_t d_norm = fw->scratch_norm;
+    touka_buf_t d_q = fw->scratch_q;
+    touka_buf_t d_k = fw->scratch_k;
+    touka_buf_t d_v = fw->scratch_v;
+    touka_buf_t d_o = fw->scratch_o;
 
-    // 1) RMSNorm on device (d_hidden = pre-norm hidden, already uploaded)
-    touka_buf_t d_hidden = upload_buf(ops, hidden_in, hbytes);
-    touka_buf_t d_norm = ops->buf_alloc(hbytes, 0);
-    touka_buf_t d_q = ops->buf_alloc(QDIM * sizeof(float), 0);
-    touka_buf_t d_k = ops->buf_alloc(KDIM * sizeof(float), 0);
-    touka_buf_t d_v = ops->buf_alloc(KDIM * sizeof(float), 0);
-    touka_buf_t d_o = ops->buf_alloc(hbytes, 0);
-    if (d_hidden == nullptr || d_norm == nullptr || d_q == nullptr || d_k == nullptr ||
-        d_v == nullptr || d_o == nullptr) {
-        return TOUKA_ERR_NOMEM;
-    }
+    // 1) RMSNorm on device
     if (fw->rmsnorm != nullptr) {
         const touka_status_t rst = fw->rmsnorm((float *)buf_payload_of_dev(fw, d_norm),
                                                (const float *)buf_payload_of_dev(fw, d_hidden),
@@ -459,15 +445,18 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             return rst;
         }
     } else {
-        // fallback: host RMSNorm + upload
-        vec_rmsnorm(hidden_in, hidden_out, nullptr, HIDDEN);
         void *pin = ops->pinned_alloc(hbytes);
-        memcpy(pin, hidden_out, hbytes);
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        vec_rmsnorm((const float *)pin, (float *)pin, nullptr, HIDDEN);
         (void)ops->h2d_async(d_norm, 0, pin, hbytes, 0);
         ops->pinned_free(pin);
     }
 
-    // 2) q/k/v projections (trellis_gemv on packed int8 weights, post-norm input)
+    // 2) q/k/v projections (packed int8 GEMV, post-norm input)
     touka_status_t st = TOUKA_OK;
     if (L->q != nullptr) {
         st = ops->trellis_gemv(d_q, L->q, d_norm, QDIM, HIDDEN, 0);
@@ -485,40 +474,38 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     // 3) attention: linear (20 layers) or global softmax (4 layers)
     const bool global = (layer == 5u || layer == 11u || layer == 17u || layer == 23u);
     if (global) {
-        // paged fp32 K/V cache: append this token's k/v, then run attention
         if (fw->kv_len[layer] == 0) {
             fw->kv_k[layer] = ops->buf_alloc(KDIM * 4096u * sizeof(float), 0);
             fw->kv_v[layer] = ops->buf_alloc(KDIM * 4096u * sizeof(float), 0);
-            fw->kv_len[layer] = 1u;
+            if (fw->kv_k[layer] == nullptr || fw->kv_v[layer] == nullptr) {
+                return TOUKA_ERR_NOMEM;
+            }
         }
-        // write k/v into the cache at position kv_len-1 (device-to-device)
-        const size_t off = (size_t)(fw->kv_len[layer] - 1u) * KDIM * sizeof(float);
-        // The plugin exposes no D2D primitive, so copy through pinned host
-        // memory (small: KDIM floats per token).
-        void *pk = buf_payload_host(ops, d_k, KDIM * sizeof(float));
-        void *pv = buf_payload_host(ops, d_v, KDIM * sizeof(float));
-        if (pk != nullptr && pv != nullptr) {
-            (void)ops->h2d_async(fw->kv_k[layer], off, pk, KDIM * sizeof(float), 0);
-            (void)ops->h2d_async(fw->kv_v[layer], off, pv, KDIM * sizeof(float), 0);
-            ops->pinned_free(pk);
-            ops->pinned_free(pv);
-        }
-        fw->kv_len[layer]++;
-        // attention over the full cache so far
-        touka_buf_t d_attn = ops->buf_alloc(QDIM * sizeof(float), 0);
-        if (d_attn == nullptr) {
+        const size_t off = (size_t)fw->kv_len[layer] * KDIM * sizeof(float);
+        void *pk = ops->pinned_alloc(KDIM * sizeof(float));
+        void *pv = ops->pinned_alloc(KDIM * sizeof(float));
+        if (pk == nullptr || pv == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
+        (void)ops->d2h_async(pk, d_k, 0, KDIM * sizeof(float), 0);
+        (void)ops->d2h_async(pv, d_v, 0, KDIM * sizeof(float), 0);
+        (void)ops->sync_stream(0);
+        (void)ops->h2d_async(fw->kv_k[layer], off, pk, KDIM * sizeof(float), 0);
+        (void)ops->h2d_async(fw->kv_v[layer], off, pv, KDIM * sizeof(float), 0);
+        ops->pinned_free(pk);
+        ops->pinned_free(pv);
+        fw->kv_len[layer]++;
+
+        touka_buf_t d_attn = fw->scratch_moe;
         st = ops->attn_k8v4_gqa3(d_attn, d_q, fw->kv_k[layer], fw->kv_v[layer],
                                  KV_HEADS, HEAD_DIM, fw->kv_len[layer], 1024u, true, 0);
-        if (st == TOUKA_OK && L->o != nullptr) {
+        if (st != TOUKA_OK) {
+            return st;
+        }
+        if (L->o != nullptr) {
             st = ops->trellis_gemv(d_o, L->o, d_attn, HIDDEN, QDIM, 0);
         }
-        ops->buf_free(d_attn);
     } else if (fw->lin_attn != nullptr) {
-        // Recurrent linear attention: one launch updates the [KV][D][D] state
-        // and produces the readout. State is per-layer and persists across
-        // tokens (that is the whole point: no O(S) cache on 20/24 layers).
         if (fw->lin_state[layer] == nullptr) {
             fw->lin_state[layer] =
                 ops->buf_alloc(KV_HEADS * HEAD_DIM * HEAD_DIM * sizeof(float), 0);
@@ -526,69 +513,51 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
                 return TOUKA_ERR_NOMEM;
             }
         }
-        touka_buf_t d_attn = ops->buf_alloc(QDIM * sizeof(float), 0);
-        if (d_attn == nullptr) {
-            return TOUKA_ERR_NOMEM;
-        }
-        // d_q is [HQ*D] fp32 on device; d_k/d_v are [KV*D]. The export takes
-        // raw device pointers, which we obtain through the plugin's payload
-        // export resolved once at init.
-        // decay: the official config exposes no per-layer recurrence constant;
-        // 0.999 keeps the state stable over 128K steps (DRAFT until the
-        // official inference code is available).
-        st = fw->lin_attn(dev_ptr(fw, d_q), dev_ptr(fw, d_k), dev_ptr(fw, d_v),
-                          dev_ptr(fw, fw->lin_state[layer]), dev_ptr(fw, d_attn),
+        st = fw->lin_attn((const float *)buf_payload_of_dev(fw, d_q),
+                          (const float *)buf_payload_of_dev(fw, d_k),
+                          (const float *)buf_payload_of_dev(fw, d_v),
+                          (float *)buf_payload_of_dev(fw, fw->lin_state[layer]),
+                          (float *)buf_payload_of_dev(fw, fw->scratch_moe),
                           KV_HEADS, HEAD_DIM, 1u, 0.999f);
-        if (st == TOUKA_OK && L->o != nullptr) {
-            st = ops->trellis_gemv(d_o, L->o, d_attn, HIDDEN, QDIM, 0);
+        if (st != TOUKA_OK) {
+            return st;
         }
-        ops->buf_free(d_attn);
+        if (L->o != nullptr) {
+            st = ops->trellis_gemv(d_o, L->o, fw->scratch_moe, HIDDEN, QDIM, 0);
+        }
     } else {
-        // Fallback: the streaming attention kernel with seq_len=1 (numerically
-        // a single-token softmax, not the true recurrence; used only when the
-        // plugin lacks the linear-attention export).
-        touka_buf_t d_attn = ops->buf_alloc(QDIM * sizeof(float), 0);
-        if (d_attn == nullptr) {
-            return TOUKA_ERR_NOMEM;
-        }
+        touka_buf_t d_attn = fw->scratch_moe;
         st = ops->attn_k8v4_gqa3(d_attn, d_q, d_k, d_v, KV_HEADS, HEAD_DIM, 1u, 1u, false, 0);
-        if (st == TOUKA_OK && L->o != nullptr) {
+        if (st != TOUKA_OK) {
+            return st;
+        }
+        if (L->o != nullptr) {
             st = ops->trellis_gemv(d_o, L->o, d_attn, HIDDEN, QDIM, 0);
         }
-        ops->buf_free(d_attn);
     }
     if (st != TOUKA_OK) {
         return st;
     }
 
-    // 4) MoE: top-8 routing over 128 experts (packed int8)
+    // 4) MoE: device router -> device top-8 -> batched experts (packed int8)
     if (L->router_packed != nullptr) {
-        // Device router: one DP4A GEMV (128x2304 packed int8) + a 512-byte D2H.
-        // The old host path did 128x2304 FMAs per layer on Colab's 2 vCPUs
-        // (~14 ms/token over 48 layer executions).
-        touka_buf_t d_rlogits = ops->buf_alloc(L->n_experts * sizeof(float), 0);
-        touka_buf_t d_ids = ops->buf_alloc(L->top_k * sizeof(unsigned), 0);
-        touka_buf_t d_w = ops->buf_alloc(L->top_k * sizeof(float), 0);
-        if (d_rlogits == nullptr || d_ids == nullptr || d_w == nullptr) {
-            return TOUKA_ERR_NOMEM;
+        touka_buf_t d_rlogits = fw->scratch_rlogits;
+        touka_buf_t d_ids = fw->scratch_ids;
+        touka_buf_t d_w = fw->scratch_w;
+        st = ops->trellis_gemv(d_rlogits, L->router_packed, d_norm, L->n_experts,
+                               HIDDEN, 0);
+        if (st != TOUKA_OK) {
+            return st;
         }
-        // router input is the post-norm vector (d_norm)
-        touka_status_t rst = ops->trellis_gemv(d_rlogits, L->router_packed, d_norm,
-                                               L->n_experts, HIDDEN, 0);
-        if (rst != TOUKA_OK) {
-            return rst;
-        }
-        // top-8 + softmax on device (no D2H of logits, no host selection loop)
         if (fw->top8 != nullptr) {
-            rst = fw->top8((float *)buf_payload_of_dev(fw, d_rlogits),
-                           (unsigned *)buf_payload_of_dev(fw, d_ids),
-                           (float *)buf_payload_of_dev(fw, d_w),
-                           L->n_experts, L->top_k);
-            if (rst != TOUKA_OK) {
-                return rst;
+            st = fw->top8((float *)buf_payload_of_dev(fw, d_rlogits),
+                          (unsigned *)buf_payload_of_dev(fw, d_ids),
+                          (float *)buf_payload_of_dev(fw, d_w),
+                          L->n_experts, L->top_k);
+            if (st != TOUKA_OK) {
+                return st;
             }
         }
-        // stage ids/weights to host for the batched MoE dispatch (tiny: 64B)
         void *pid = ops->pinned_alloc(L->top_k * sizeof(unsigned));
         if (pid == nullptr) {
             return TOUKA_ERR_NOMEM;
@@ -597,24 +566,26 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         (void)ops->sync_stream(0);
         memcpy(L->ids, pid, L->top_k * sizeof(unsigned));
         ops->pinned_free(pid);
-        ops->buf_free(d_rlogits);
-        ops->buf_free(d_ids);
-        ops->buf_free(d_w);
     } else if (L->router_host != nullptr) {
-
-        // Official router on the host-resident fp32 copy (converted ONCE at
-        // init): logits[e] = sum_c router_host[e][c] * hidden[c] + bias[e].
-        // The hidden vector is already on the host (hidden_out).
+        float *hn = (float *)malloc(hbytes);
+        void *pin = ops->pinned_alloc(hbytes);
+        if (hn == nullptr || pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin, d_norm, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        memcpy(hn, pin, hbytes);
+        ops->pinned_free(pin);
         float rlogits[MAX_EXPERTS];
         for (uint32_t e = 0; e < L->n_experts; e++) {
             float acc = L->router_bias_host[e];
             const float *row = L->router_host + (size_t)e * HIDDEN;
             for (uint32_t c = 0; c < HIDDEN; c++) {
-                acc += row[c] * hidden_out[c];
+                acc += row[c] * hn[c];
             }
             rlogits[e] = acc;
         }
-        // top-8 selection
+        free(hn);
         for (uint32_t k = 0; k < L->top_k; k++) {
             uint32_t best = 0;
             float bv = -INFINITY;
@@ -631,39 +602,59 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             L->ids[k] = best;
         }
     }
+
+    // 5) MoE experts (packed int8, batched dispatch)
     if (L->moe_ptrs_dev != nullptr) {
-        touka_buf_t d_logits = ops->buf_alloc(L->n_experts * sizeof(float), 0);
-        touka_buf_t d_moe = ops->buf_alloc(hbytes, 0);
-        if (d_logits == nullptr || d_moe == nullptr) {
-            return TOUKA_ERR_NOMEM;
-        }
-        st = ops->trellis_moe_fused(d_moe, d_logits,
+        st = ops->trellis_moe_fused(d_norm, fw->scratch_rlogits,
                                     (const touka_buf_t *)L->moe_ptrs, L->ids, L->top_k,
                                     HIDDEN, INTERMEDIATE, layer, 0);
         if (st != TOUKA_OK) {
             return st;
         }
-        // residual: acc = norm_out + moe_out on device (no D2H)
-        if (fw->residual_add != nullptr) {
-            st = fw->residual_add((float *)buf_payload_of_dev(fw, d_norm),
-                                  (const float *)buf_payload_of_dev(fw, d_moe), HIDDEN);
+    }
+
+    // 6) residuals on device: hidden += o_out; hidden += moe_out (norm_out)
+    if (fw->residual_add != nullptr) {
+        if (L->o != nullptr) {
+            const touka_status_t r1 = fw->residual_add(
+                (float *)buf_payload_of_dev(fw, d_hidden),
+                (const float *)buf_payload_of_dev(fw, d_o), HIDDEN);
+            if (r1 != TOUKA_OK) {
+                return r1;
+            }
         }
-        ops->buf_free(d_logits);
-        ops->buf_free(d_moe);
+        const touka_status_t r2 = fw->residual_add(
+            (float *)buf_payload_of_dev(fw, d_hidden),
+            (const float *)buf_payload_of_dev(fw, d_norm), HIDDEN);
+        if (r2 != TOUKA_OK) {
+            return r2;
+        }
+    } else {
+        void *pin = ops->pinned_alloc(hbytes);
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        float *acc = (float *)malloc(hbytes);
+        memcpy(acc, pin, hbytes);
+        (void)ops->d2h_async(pin, d_o, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        for (uint32_t i = 0; i < HIDDEN; i++) acc[i] += ((float *)pin)[i];
+        (void)ops->d2h_async(pin, d_norm, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        for (uint32_t i = 0; i < HIDDEN; i++) acc[i] += ((float *)pin)[i];
+        memcpy(pin, acc, hbytes);
+        (void)ops->h2d_async(d_hidden, 0, pin, hbytes, 0);
+        (void)ops->sync_stream(0);
+        ops->pinned_free(pin);
+        free(acc);
     }
 
-    // download the layer output ONCE (the only D2H in the whole layer)
-    void *pout = ops->pinned_alloc(hbytes);
-    if (pout == nullptr) {
-        return TOUKA_ERR_NOMEM;
-    }
-    (void)ops->d2h_async(pout, d_norm, 0, hbytes, 0);
-    (void)ops->sync_stream(0);
-    memcpy(hidden_out, pout, hbytes);
-    ops->pinned_free(pout);
-
-    // final residual with the pre-norm input (host, one pass over 2304)
-    vec_add(hidden_out, hidden_in, HIDDEN);
+    // swap: d_hidden now holds the updated state; hand the scratch back
+    touka_buf_t t = fw->hidden_dev;
+    fw->hidden_dev = d_norm;
+    fw->scratch_norm = t;
     return TOUKA_OK;
 }
 
@@ -707,18 +698,50 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         }
     }
 
-    // 2) layer stack: 24 layers, core 6..17 x 3 passes
-    float tmp[HIDDEN];
+    // 2) layer stack: 24 layers, core 6..17 x 3 passes — hidden stays on the
+    // device for the WHOLE token (one H2D here, one D2H after lm_head).
+    if (fw->hidden_dev == nullptr) {
+        fw->hidden_dev = fw->ops->buf_alloc(HIDDEN * sizeof(float), 0);
+        fw->scratch_norm = fw->ops->buf_alloc(HIDDEN * sizeof(float), 0);
+        fw->scratch_q = fw->ops->buf_alloc(QDIM * sizeof(float), 0);
+        fw->scratch_k = fw->ops->buf_alloc(KDIM * sizeof(float), 0);
+        fw->scratch_v = fw->ops->buf_alloc(KDIM * sizeof(float), 0);
+        fw->scratch_o = fw->ops->buf_alloc(HIDDEN * sizeof(float), 0);
+        fw->scratch_moe = fw->ops->buf_alloc(HIDDEN * sizeof(float), 0);
+        fw->scratch_rlogits = fw->ops->buf_alloc(MAX_EXPERTS * sizeof(float), 0);
+        fw->scratch_ids = fw->ops->buf_alloc(MAX_EXPERTS * sizeof(unsigned), 0);
+        fw->scratch_w = fw->ops->buf_alloc(MAX_EXPERTS * sizeof(float), 0);
+    }
+    {
+        void *pin = fw->ops->pinned_alloc(HIDDEN * sizeof(float));
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        memcpy(pin, hidden, HIDDEN * sizeof(float));
+        (void)fw->ops->h2d_async(fw->hidden_dev, 0, pin, HIDDEN * sizeof(float), 0);
+        fw->ops->pinned_free(pin);
+        (void)fw->ops->sync_stream(0);
+    }
     for (uint32_t l = 0; l < fw->cfg.n_layers && l < MAX_LAYERS; l++) {
         const bool core = (l >= fw->cfg.core_start && l < fw->cfg.core_end);
         const uint32_t passes = core ? fw->cfg.core_passes : 1u;
         for (uint32_t p = 0; p < passes; p++) {
-            const touka_status_t st = forward_layer(fw, l, hidden, tmp);
+            const touka_status_t st = forward_layer(fw, l, fw->hidden_dev);
             if (st != TOUKA_OK) {
                 return st;
             }
-            memcpy(hidden, tmp, sizeof(hidden));
         }
+    }
+    // download the final hidden (after the layer stack)
+    {
+        void *pin = fw->ops->pinned_alloc(HIDDEN * sizeof(float));
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)fw->ops->d2h_async(pin, fw->hidden_dev, 0, HIDDEN * sizeof(float), 0);
+        (void)fw->ops->sync_stream(0);
+        memcpy(hidden, pin, HIDDEN * sizeof(float));
+        fw->ops->pinned_free(pin);
     }
 
     // 3) lm_head projection: [vocab x 2304] x hidden -> logits
