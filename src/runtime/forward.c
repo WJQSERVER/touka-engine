@@ -240,8 +240,14 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     if (touka_repo_find_tensor(repo, "embed_int8") == nullptr) {
         TOUKA_LOGI("forward: embed kept as raw bin (read via mmap in step)");
     }
-    fw->lm_head = load_tensor(fw->ops, repo, "lm_head");
-    if (fw->lm_head == nullptr) {
+    fw->lm_head = load_tensor(fw->ops, repo, "lm_head_packed");
+    if (fw->lm_head != nullptr) {
+        TOUKA_LOGI("forward: lm_head packed int8 loaded (%llu bytes)",
+                   (unsigned long long)(fw->lm_head != nullptr
+                       ? touka_repo_find_tensor(repo, "lm_head_packed")->data_end -
+                         touka_repo_find_tensor(repo, "lm_head_packed")->data_begin
+                       : 0));
+    } else {
         TOUKA_LOGW("forward: lm_head not converted yet (logits = hidden passthrough)");
     }
 
@@ -782,20 +788,22 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         fw->ops->pinned_free(pin);
     }
 
-    // 3) lm_head projection: [vocab x 2304] x hidden -> logits
+    // 3) lm_head projection: [vocab x 2304] packed int8 x hidden -> logits
+    // (hidden is already on the device at fw->hidden_dev — no H2D needed)
     fw->stats.eval_tokens++;
-    fw->stats.eval_ms += (now_seconds_impl() - fw->eval_t0) * 1e3;
     if (fw->lm_head != nullptr) {
-        touka_buf_t d_hidden = upload_buf(fw->ops, hidden, sizeof(hidden));
         touka_buf_t d_logits = fw->ops->buf_alloc(vocab * sizeof(float), 0);
-        if (d_hidden == nullptr || d_logits == nullptr) {
+        if (d_logits == nullptr) {
             return TOUKA_ERR_NOMEM;
         }
-        const touka_status_t st = fw->ops->trellis_gemv(d_logits, fw->lm_head, d_hidden,
+        const touka_status_t st = fw->ops->trellis_gemv(d_logits, fw->lm_head,
+                                                       fw->hidden_dev,
                                                        (uint32_t)vocab, HIDDEN, 0);
         if (st != TOUKA_OK) {
             return st;
         }
+        // D2H: 200058 floats = 800 KB (the only per-token D2H besides the
+        // final layer download)
         void *pin = fw->ops->pinned_alloc(vocab * sizeof(float));
         if (pin == nullptr) {
             return TOUKA_ERR_NOMEM;
@@ -804,9 +812,10 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         (void)fw->ops->sync_stream(0);
         memcpy(out_logits, pin, vocab * sizeof(float));
         fw->ops->pinned_free(pin);
-        fw->ops->buf_free(d_hidden);
         fw->ops->buf_free(d_logits);
+        fw->stats.eval_ms += (now_seconds_impl() - fw->eval_t0) * 1e3;
     } else {
+        fw->stats.eval_ms += (now_seconds_impl() - fw->eval_t0) * 1e3;
         for (size_t i = 0; i < vocab; i++) {
             out_logits[i] = hidden[i % HIDDEN];
         }
