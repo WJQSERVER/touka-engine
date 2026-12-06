@@ -581,8 +581,6 @@ static void decode_trellis(const void *codes, const float *lut,
                            const float *scales,
                            uint32_t m, uint32_t n, uint32_t k, uint32_t g,
                            uint32_t K, uint32_t hash_mult, float *out) {
-    fprintf(stderr, "DBG trellis: codes=%p lut=%p scales=%p m=%u n=%u k=%u g=%u K=%u hm=%u\n",
-            codes, (const void *)lut, (const void *)scales, m, n, k, g, K, hash_mult);
     const uint32_t words_per_row = (n * k + 31u) / 32u;
     const uint32_t n_groups = n / g;
     // hash shift: how many bits to discard from the 32-bit hash product
@@ -613,7 +611,10 @@ static void decode_trellis(const void *codes, const float *lut,
             // LUT index: direct (rtr) or hashed (ht)
             uint32_t lut_idx;
             if (hash_mult != 0) {
-                lut_idx = (uint32_t)(((uint64_t)state * hash_mult) >> hash_shift);
+                // official hash: 32-bit wraparound multiply FIRST (mod 2^32),
+                // then Fibonacci shift — a 64-bit product would leak high bits
+                // into the index and walk off the [K, g] LUT
+                lut_idx = (uint32_t)(state * hash_mult) >> hash_shift;
             } else {
                 lut_idx = state;
             }
