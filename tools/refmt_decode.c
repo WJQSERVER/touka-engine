@@ -205,7 +205,276 @@ static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
 
 // ---------- decoders -----------------------------------------------------------
 
-// ---- Trellis decoder (rtr*, ht*) ------------------------------------------------
+// ---- RHT (Randomized Hadamard Transform) ----------------------------------------
+// The official quantizer rotates weights into a Hadamard-transformed basis:
+//   Q = R_out^T @ W_raw @ R_in   (where R = H @ diag(signs) / sqrt(dim))
+// The decoded codes give Q (rotated basis). The effective weight is:
+//   W_eff = R_out^T @ Q @ R_in
+// We compute this in the converter so the forward GEMV uses W_eff directly.
+
+// Sylvester Hadamard matrix for size 2^a (a >= 0).
+static float *build_sylvester(uint32_t a) {
+    uint32_t n = 1u << a;
+    float *H = (float *)calloc((size_t)n * n, sizeof(float));
+    if (H == nullptr) return nullptr;
+    H[0] = 1.0f;
+    uint32_t sz = 1;
+    while (sz < n) {
+        for (uint32_t i = 0; i < sz; i++) {
+            for (uint32_t j = 0; j < sz; j++) {
+                H[(size_t)(i + sz) * n + j] = H[(size_t)i * n + j];
+                H[(size_t)i * n + (j + sz)] = H[(size_t)i * n + j];
+                H[(size_t)(i + sz) * n + (j + sz)] = -H[(size_t)i * n + j];
+            }
+        }
+        sz *= 2;
+    }
+    return H;
+}
+
+// Paley Hadamard matrix of order q+1 (q prime, q ≡ 3 mod 4).
+static float *build_paley(uint32_t q) {
+    uint32_t n = q + 1;
+    float *S = (float *)calloc((size_t)n * n, sizeof(float));
+    if (S == nullptr) return nullptr;
+    // quadratic residues mod q
+    unsigned char *qr = (unsigned char *)calloc(q, 1);
+    for (uint32_t x = 1; x < q; x++) {
+        qr[(x * x) % q] = 1;
+    }
+    // S[0, 1:] = 1, S[1:, 0] = -1
+    S[0 * n + 0] = 0;
+    for (uint32_t j = 1; j < n; j++) S[j] = 1.0f;
+    for (uint32_t i = 1; i < n; i++) S[(size_t)i * n] = -1.0f;
+    // S[1:, 1:] = chi[(j-i) mod q]; chi[0] = 0 (the diagonal is completed by +I)
+    for (uint32_t i = 1; i < n; i++) {
+        for (uint32_t j = 1; j < n; j++) {
+            uint32_t d = (j + q - i) % q;
+            float chi = 0.0f;
+            if (d != 0) chi = qr[d] ? 1.0f : -1.0f;
+            S[(size_t)i * n + j] = chi;
+        }
+    }
+    free(qr);
+    // H = S + I
+    for (uint32_t i = 0; i < n; i++) S[(size_t)i * n + i] += 1.0f;
+    return S;
+}
+
+// Factor search (hadamard_factors_np): try a from log2(n) down to 0, take the
+// FIRST split n = 2^a · p where p ∈ {1,2} or (p-1 prime and ≡ 3 mod 4). The
+// largest power of two alone need not qualify (2304 = 2^8·9 fails, 2^5·72
+// works with Paley order 72 / q=71). Returns 0 and allocates A (2^a × 2^a)
+// and B (p × p) on success, -1 when no construction exists.
+static int hadamard_factors(uint32_t n, uint32_t *a_out, uint32_t *p_out,
+                            float **A_out, float **B_out) {
+    for (int ai = (n > 1u) ? (int)31 - __builtin_clz(n) : 0; ai >= 0; ai--) {
+        const uint32_t half = 1u << ai;
+        if (n % half) continue;
+        const uint32_t p = n / half;
+        int ok = 0;
+        if (p == 1 || p == 2) {
+            ok = 1;
+        } else {
+            int prime = (p - 1) > 1;
+            for (uint32_t d = 2; d * d <= p - 1; d++) {
+                if ((p - 1) % d == 0) { prime = 0; break; }
+            }
+            ok = prime && ((p - 1) % 4u == 3u);
+        }
+        if (!ok) continue;
+        float *A = build_sylvester((uint32_t)ai);
+        if (A == nullptr) return -1;
+        float *B = nullptr;
+        if (p == 1) {
+            B = (float *)malloc(4u);
+            if (B != nullptr) B[0] = 1.0f;
+        } else if (p == 2) {
+            B = (float *)malloc(4u * 4u);
+            if (B != nullptr) {
+                B[0] = 1.0f; B[1] = 1.0f; B[2] = 1.0f; B[3] = -1.0f;
+            }
+        } else {
+            B = build_paley(p - 1u);
+        }
+        if (B == nullptr) { free(A); return -1; }
+        // report the factor DIMENSIONS (2^a × p), not the exponent: the
+        // Kronecker kernels index with the dimensions directly
+        *a_out = half;
+        *p_out = p;
+        *A_out = A;
+        *B_out = B;
+        return 0;
+    }
+    return -1;
+}
+
+// Full dense H = A ⊗ B for size n (selftest/verification helper).
+static float *build_hadamard_full(uint32_t n) {
+    uint32_t half, p;
+    float *A, *B;
+    if (hadamard_factors(n, &half, &p, &A, &B) != 0) return nullptr;
+    float *H = (float *)malloc((size_t)n * n * sizeof(float));
+    if (H == nullptr) { free(A); free(B); return nullptr; }
+    for (uint32_t bi = 0; bi < half; bi++) {
+        for (uint32_t bj = 0; bj < half; bj++) {
+            const float av = A[(size_t)bi * half + bj];
+            for (uint32_t k = 0; k < p; k++) {
+                for (uint32_t l = 0; l < p; l++) {
+                    H[(size_t)(bi * p + k) * n + (bj * p + l)] = av * B[(size_t)k * p + l];
+                }
+            }
+        }
+    }
+    free(A);
+    free(B);
+    return H;
+}
+
+// ---- factorized RHT application -------------------------------------------------
+// Applying H = A ⊗ B costs O(n²·(a+b)) instead of O(n³) by working on the
+// factor matrices directly. For n=2304 (a=5, p=72) that is ~22x less
+// arithmetic — the difference between ~1 s and ~50 s per matrix on the
+// 2-vCPU Colab VM.
+
+// T = W @ (A ⊗ B); W: m × (ar·br) row-major. Scratch y1 (m·n), y2 (m·n).
+static void kron_right(const float *W, uint32_t m, uint32_t ar, uint32_t br,
+                       const float *A, const float *B, float *T, float *y1,
+                       float *y2) {
+    const uint32_t n = ar * br;
+    // y1[(r·ar+i)][j] = Σ_c W[r][i·br+c] · B[c][j]
+    for (uint32_t r = 0; r < m; r++) {
+        for (uint32_t i = 0; i < ar; i++) {
+            const float *wrow = W + (size_t)r * n + (size_t)i * br;
+            float *y1row = y1 + ((size_t)r * ar + i) * br;
+            for (uint32_t j = 0; j < br; j++) {
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < br; c++) {
+                    acc += wrow[c] * B[(size_t)c * br + j];
+                }
+                y1row[j] = acc;
+            }
+        }
+    }
+    // y2[(r·br+j)][i] = y1[(r·ar+i)][j]
+    for (uint32_t r = 0; r < m; r++) {
+        for (uint32_t i = 0; i < ar; i++) {
+            const float *src = y1 + ((size_t)r * ar + i) * br;
+            for (uint32_t j = 0; j < br; j++) {
+                y2[((size_t)r * br + j) * ar + i] = src[j];
+            }
+        }
+    }
+    // T[r][i·br+j] = Σ_k y2[(r·br+j)][k] · A[i][k]
+    for (uint32_t r = 0; r < m; r++) {
+        for (uint32_t i = 0; i < ar; i++) {
+            for (uint32_t j = 0; j < br; j++) {
+                const float *y2row = y2 + ((size_t)r * br + j) * ar;
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < ar; k++) {
+                    acc += y2row[k] * A[(size_t)i * ar + k];
+                }
+                T[(size_t)r * n + (size_t)i * br + j] = acc;
+            }
+        }
+    }
+}
+
+// T = (A ⊗ B)^T @ W; W: (ar·br) × n row-major. Scratch v (m·n), t2 (m·n).
+static void kron_left(const float *W, uint32_t ar, uint32_t br, uint32_t n,
+                      const float *A, const float *B, float *T, float *v,
+                      float *t2) {
+    const uint32_t m = ar * br;
+    // v[i2][t][c] = Σ_t' W[i2·br+t'][c] · B[t'][t]   (B^T @ W_block(i2))
+    for (uint32_t i2 = 0; i2 < ar; i2++) {
+        for (uint32_t t = 0; t < br; t++) {
+            for (uint32_t c = 0; c < n; c++) {
+                float acc = 0.0f;
+                for (uint32_t t2 = 0; t2 < br; t2++) {
+                    acc += W[((size_t)i2 * br + t2) * n + c] * B[(size_t)t2 * br + t];
+                }
+                v[((size_t)i2 * br + t) * n + c] = acc;
+            }
+        }
+    }
+    // T[(i·br+t)][c] = Σ_i2 A[i2][i] · v[i2][t][c]
+    for (uint32_t i = 0; i < ar; i++) {
+        for (uint32_t t = 0; t < br; t++) {
+            for (uint32_t c = 0; c < n; c++) {
+                float acc = 0.0f;
+                for (uint32_t i2 = 0; i2 < ar; i2++) {
+                    acc += A[(size_t)i2 * ar + i] * v[((size_t)i2 * br + t) * n + c];
+                }
+                t2[((size_t)i * br + t) * n + c] = acc;
+            }
+        }
+    }
+    memcpy(T, t2, (size_t)m * n * sizeof(float));
+}
+
+// Apply RHT to a weight matrix: W_eff = R_out^T @ W @ R_in
+//   R_in  = H_n @ diag(signs_in) / sqrt(n)      (signs_in may be null: all-ones)
+//   R_out = H_m @ diag(signs_out) / sqrt(m)     (applied only when non-null)
+// W is m×n (row-major), updated in place. If a side has no Hadamard
+// construction that side's rotation is skipped (matrix left unchanged for n).
+static void apply_rht(float *W, uint32_t m, uint32_t n,
+                      const float *signs_in, const float *signs_out) {
+    uint32_t ar_n, br_n;
+    float *An = nullptr, *Bn = nullptr;
+    if (hadamard_factors(n, &ar_n, &br_n, &An, &Bn) != 0) {
+        return; // no rotation for this size (weights unchanged)
+    }
+    float *t1 = (float *)malloc((size_t)m * n * sizeof(float));
+    float *s1 = (float *)malloc((size_t)m * n * sizeof(float));
+    float *s2 = (float *)malloc((size_t)m * n * sizeof(float));
+    if (t1 == nullptr || s1 == nullptr || s2 == nullptr) {
+        free(t1); free(s1); free(s2); free(An); free(Bn);
+        return;
+    }
+    // input side: T1 = (W @ H_n) · diag(signs_in) / sqrt(n)
+    kron_right(W, m, ar_n, br_n, An, Bn, t1, s1, s2);
+    const float inv_sqrt_n = 1.0f / sqrtf((float)n);
+    const size_t mn = (size_t)m * n;
+    if (signs_in != nullptr) {
+        for (uint32_t i = 0; i < m; i++) {
+            for (uint32_t j = 0; j < n; j++) {
+                t1[(size_t)i * n + j] *= signs_in[j] * inv_sqrt_n;
+            }
+        }
+    } else {
+        for (size_t x = 0; x < mn; x++) t1[x] *= inv_sqrt_n;
+    }
+    free(An);
+    free(Bn);
+
+    if (signs_out != nullptr) {
+        uint32_t ar_m, br_m;
+        float *Am = nullptr, *Bm = nullptr;
+        if (hadamard_factors(m, &ar_m, &br_m, &Am, &Bm) == 0) {
+            // output side: T2 = diag(signs_out) · (H_m^T @ T1) / sqrt(m)
+            kron_left(t1, ar_m, br_m, n, Am, Bm, s1, s2, t1);
+            const float inv_sqrt_m = 1.0f / sqrtf((float)m);
+            for (uint32_t i = 0; i < m; i++) {
+                for (uint32_t j = 0; j < n; j++) {
+                    s1[(size_t)i * n + j] *= signs_out[i] * inv_sqrt_m;
+                }
+            }
+            memcpy(W, s1, mn * sizeof(float));
+            free(Am);
+            free(Bm);
+        } else {
+            memcpy(W, t1, mn * sizeof(float));
+        }
+    } else {
+        // no output rotation: W_eff = Q @ R_in
+        memcpy(W, t1, mn * sizeof(float));
+    }
+    free(t1);
+    free(s1);
+    free(s2);
+}
+
+// ---- Trellis decoder (rtr*, ht*) ------------------------------------------------// ---- Trellis decoder (rtr*, ht*) ------------------------------------------------
 // 12-bit state windows over the packed bitstream, mapped through the LUT.
 // Official semantics from runtime_cuda/inkling/formats.py:
 //   state(group ending at col last) = ((w[bp>>5] | w[(bp>>5)+1]<<32) >> (bp&31)) & 4095
@@ -215,7 +484,7 @@ static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
 //   values = lut[lut_idx * g + t] for t=0..g-1 within the group
 // codes: uint32 words (from safetensors U32 tensor), little-endian.
 static void decode_trellis(const void *codes, const float *lut,
-                           const float *scales, const float *signs_in,
+                           const float *scales,
                            uint32_t m, uint32_t n, uint32_t k, uint32_t g,
                            uint32_t K, uint32_t hash_mult, float *out) {
     const uint32_t words_per_row = (n * k + 31u) / 32u;
@@ -258,11 +527,8 @@ static void decode_trellis(const void *codes, const float *lut,
             const float *lut_row = lut + (size_t)lut_idx * g;
             for (uint32_t t = 0; t < g && (grp * g + t) < n; t++) {
                 const uint32_t col = grp * g + t;
-                float val = lut_row[t] * scale;
-                if (signs_in != nullptr) {
-                    val *= signs_in[col];
-                }
-                out[(size_t)r * n + col] = val;
+                // pure Q: no signs here — signs belong to R_in/R_out (apply_rht)
+                out[(size_t)r * n + col] = lut_row[t] * scale;
             }
         }
     }
@@ -272,7 +538,7 @@ static void decode_trellis(const void *codes, const float *lut,
 // k-bit indices, LSB-first byte packing (lm6: 4 indices in 3 bytes).
 // values = levels[idx] * row_scale
 static void decode_lm_fmt(const void *codes, const float *levels,
-                          const float *scales, const float *signs_in,
+                          const float *scales,
                           uint32_t m, uint32_t n, uint32_t k, float *out) {
     const unsigned char *c = (const unsigned char *)codes;
 
@@ -284,9 +550,9 @@ static void decode_lm_fmt(const void *codes, const float *levels,
             for (uint32_t col = 0; col < n; col++) {
                 const uint32_t uidx = row[col];
                 const int32_t sidx = (uidx & 0x80u) ? (int32_t)uidx - 256 : (int32_t)uidx;
-                float val = (float)(levels != nullptr ? levels[uidx] : (float)sidx) * scale;
-                if (signs_in != nullptr) val *= signs_in[col];
-                out[(size_t)r * n + col] = val;
+                // pure Q: no signs here — signs belong to R_in (apply_rht)
+                out[(size_t)r * n + col] =
+                    (float)(levels != nullptr ? levels[uidx] : (float)sidx) * scale;
             }
         } else if (k == 6) {
             // lm6: 4 indices per 3 bytes (v = b0 | b1<<8 | b2<<16)
@@ -301,9 +567,8 @@ static void decode_lm_fmt(const void *codes, const float *levels,
                     const uint32_t col = grp * 4u + t;
                     const uint32_t idx = (v >> (t * 6u)) & 63u;
                     const int32_t sidx = (idx & 32u) ? (int32_t)idx - 64 : (int32_t)idx;
-                    float val = (float)(levels != nullptr ? levels[idx] : (float)sidx) * scale;
-                    if (signs_in != nullptr) val *= signs_in[col];
-                    out[(size_t)r * n + col] = val;
+                    out[(size_t)r * n + col] =
+                        (float)(levels != nullptr ? levels[idx] : (float)sidx) * scale;
                 }
             }
         } else if (k == 4) {
@@ -314,9 +579,8 @@ static void decode_lm_fmt(const void *codes, const float *levels,
                 const uint32_t idx = (col % 2u == 0u)
                     ? (row[col / 2u] & 0x0Fu)
                     : (row[col / 2u] >> 4);
-                float val = (levels != nullptr ? levels[idx] : (float)idx) * scale;
-                if (signs_in != nullptr) val *= signs_in[col];
-                out[(size_t)r * n + col] = val;
+                out[(size_t)r * n + col] =
+                    (levels != nullptr ? levels[idx] : (float)idx) * scale;
             }
         }
     }
@@ -525,29 +789,55 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
         const int have_sin = st_tensor2(&st, sin_name, &sin);
         const int have_sout = st_tensor2(&st, sout_name, &sout);
         const float *lvp = have_levels ? (const float *)lv.data : nullptr;
-        const float *sinp = have_sin ? (const float *)sin.data : nullptr;
-        const signed char *soutp = have_sout ? (const signed char *)sout.data : nullptr;
         float *W = xmalloc((size_t)L->m * L->n * 4);
-        // dispatch based on format type: trellis (rtr/ht) or lm
+        // decode pure Q (no signs — signs belong to the rotation, apply_rht)
         if (L->fmt[0] == 'r' || L->fmt[0] == 'h') {
             uint32_t g = L->g > 0 ? L->g : 1u;
             uint32_t K = L->K > 0 ? L->K : 4096u;
             uint32_t hash_mult = (L->fmt[0] == 'h') ? 0x9E3779B1u : 0u;
             decode_trellis(tc.data, lvp, (const float *)sc.data,
-                          sinp, L->m, L->n, kb, g, K, hash_mult, W);
+                           L->m, L->n, kb, g, K, hash_mult, W);
         } else {
             decode_lm_fmt(tc.data, lvp, (const float *)sc.data,
-                         sinp, L->m, L->n, (uint32_t)kb, W);
+                          L->m, L->n, (uint32_t)kb, W);
         }
-        // apply signs_out if present
-        if (have_sout && soutp != nullptr) {
-            for (uint32_t r = 0; r < L->m; r++) {
-                const float so = (float)((const signed char *)soutp)[r];
-                for (uint32_t c = 0; c < L->n; c++) {
-                    W[(size_t)r * L->n + c] *= so;
-                }
+        // apply RHT: W_eff = R_out^T @ Q @ R_in (official effective_weight)
+        // signs_in is F16 in the safetensors; convert to fp32 for apply_rht
+        float *si_fp32 = nullptr, *so_fp32 = nullptr;
+        if (have_sin && sin.data != nullptr) {
+            si_fp32 = (float *)malloc((size_t)L->n * 4);
+            for (uint32_t c = 0; c < L->n; c++) {
+                const uint16_t h = *(const uint16_t *)((const unsigned char *)sin.data + (size_t)c * 2);
+                // F16 -> F32 (IEEE half precision)
+                const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+                const uint32_t exp = (h >> 10) & 0x1Fu;
+                const uint32_t mant = h & 0x3FFu;
+                uint32_t bits;
+                if (exp == 0) bits = sign;
+                else bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                memcpy(&si_fp32[c], &bits, 4);
             }
+        } else if (L->fmt[0] == 'r' || L->fmt[0] == 'h' || L->fmt[0] == 'l') {
+            // official repos always ship signs_in for packed linears; a miss
+            // here is a name-lookup failure, not an unrotated matrix
+            fprintf(stderr, "refmt: WARNING %s: %s_signs_in missing; "
+                            "baking rotation with all-ones signs\n", L->name, L->tensor);
         }
+        if (have_sout && sout.data != nullptr) {
+            so_fp32 = (float *)malloc((size_t)L->m * 4);
+            for (uint32_t r = 0; r < L->m; r++) {
+                so_fp32[r] = (float)((const signed char *)sout.data)[r];
+            }
+        } else if (L->out_rot) {
+            // official meta declares an output rotation but the tensor is
+            // absent: bake would silently produce wrong weights — say so
+            fprintf(stderr, "refmt: WARNING %s: out_rot set but %s_signs_out missing; "
+                            "output rotation skipped\n", L->name, L->tensor);
+        }
+        // apply RHT (bakes the rotation into the effective weight)
+        apply_rht(W, L->m, L->n, si_fp32, so_fp32);
+        if (si_fp32) free(si_fp32);
+        if (so_fp32) free(so_fp32);
 
         // requantize to touka packed int8: [64B hdr][M*K int8][M fp32 scales]
         const size_t codes8 = (size_t)L->m * L->n;
@@ -739,18 +1029,33 @@ int refmt_head_decode(const char *st_path, const char *meta_path,
             continue;
         }
         const int have_sin = st_tensor2(&st, signs_name, &sin);
-        const float *sinp = have_sin ? (const float *)sin.data : nullptr;
         const uint32_t rows = levels[i].rows;
         const uint32_t k = levels[i].k;
         const int is_u32 = (tc.is_u32 != 0);
         float *W = xmalloc((size_t)rows * HIDDEN * 4u);
+        // decode pure Q (signs live in the rotation, not the codes)
         if (is_u32) {
             // trellis format (rtr/ht): no hash for head levels
             decode_trellis(tc.data, (const float *)lv.data, (const float *)sc.data,
-                          sinp, rows, HIDDEN, k, 1, 4096, 0, W);
+                           rows, HIDDEN, k, 1, 4096, 0, W);
         } else {
             decode_lm_fmt(tc.data, (const float *)lv.data, (const float *)sc.data,
-                         sinp, rows, HIDDEN, k, W);
+                          rows, HIDDEN, k, W);
+        }
+        // bake the input-side RHT: W_eff = Q @ H_n diag(signs_in) / sqrt(n)
+        // (the head has no output rotation; signs_in is F16 [HIDDEN])
+        if (have_sin && sin.data != nullptr) {
+            float *si = (float *)malloc((size_t)HIDDEN * 4u);
+            for (uint32_t c = 0; c < HIDDEN; c++) {
+                const uint16_t h16 = *(const uint16_t *)((const unsigned char *)sin.data + (size_t)c * 2u);
+                const uint32_t sgn = (uint32_t)(h16 & 0x8000u) << 16;
+                const uint32_t ex = (h16 >> 10) & 0x1Fu;
+                const uint32_t mant = h16 & 0x3FFu;
+                const uint32_t bits = (ex == 0) ? sgn : (sgn | ((ex + 112u) << 23) | (mant << 13));
+                memcpy(&si[c], &bits, 4);
+            }
+            apply_rht(W, rows, HIDDEN, si, nullptr);
+            free(si);
         }
         // requantize to int8 into the output at row_base
         for (uint32_t r = 0; r < rows; r++) {
@@ -834,7 +1139,7 @@ int main(int argc, char **argv) {
             }
         }
         float *got = xmalloc((size_t)M * N * 4);
-        decode_lm_fmt(codes, nullptr, scales, nullptr, M, N, 8, got);
+        decode_lm_fmt(codes, nullptr, scales, M, N, 8, got);
         // The assertion is about the BIT semantics, not about quantization
         // being lossless: decode(code, scale) must reproduce code*scale exactly
         // (int8 quantization itself carries up to 1/127 of rounding error, and
@@ -860,7 +1165,201 @@ int main(int argc, char **argv) {
         free(codes);
         free(scales);
         free(got);
-        return max_abs < 1e-6 ? 0 : 1;
+        if (max_abs >= 1e-6) return 1;
+
+        // Hadamard orthogonality. Factor-level check (A·A^T = ar²·I,
+        // B·B^T = p²·I) is O(ar³ + p³) — microseconds — and implies the full
+        // result: (A⊗B)(A⊗B)^T = (AA^T)⊗(BB^T) = n·I. The full dense check
+        // (O(n³)) runs for two representative sizes to validate the Kronecker
+        // assembly end-to-end; the kron tests below cover the rest.
+        const uint32_t fsizes[] = {2304u, 3072u, 1152u, 512u, 72u, 96u, 12u};
+        int hfail = 0;
+        for (uint32_t hi = 0; hi < 7u; hi++) {
+            const uint32_t hn = fsizes[hi];
+            uint32_t ar, p;
+            float *A, *B;
+            if (hadamard_factors(hn, &ar, &p, &A, &B) != 0) {
+                printf("refmt selftest (hadamard %u): BUILD FAIL\n", hn);
+                hfail = 1;
+                continue;
+            }
+            double worst_fact = 0.0;
+            for (uint32_t i = 0; i < ar; i++) {
+                for (uint32_t j = 0; j < ar; j++) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < ar; c++) {
+                        acc += (double)A[(size_t)i * ar + c] * (double)A[(size_t)j * ar + c];
+                    }
+                    worst_fact = fmax(worst_fact, fabs(acc - ((i == j) ? (double)ar : 0.0)));
+                }
+            }
+            for (uint32_t i = 0; i < p; i++) {
+                for (uint32_t j = 0; j < p; j++) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < p; c++) {
+                        acc += (double)B[(size_t)i * p + c] * (double)B[(size_t)j * p + c];
+                    }
+                    worst_fact = fmax(worst_fact, fabs(acc - ((i == j) ? (double)p : 0.0)));
+                }
+            }
+            printf("refmt selftest (hadamard-factors %u = %ux%u): max|dev|=%.3g %s\n",
+                   hn, ar, p, worst_fact, worst_fact < 1e-9 ? "PASS" : "FAIL");
+            if (worst_fact >= 1e-9) hfail = 1;
+            free(A);
+            free(B);
+        }
+        // full dense orthogonality for two representative assemblies
+        const uint32_t hsizes[] = {1152u, 512u};
+        for (uint32_t hi = 0; hi < 2u; hi++) {
+            const uint32_t hn = hsizes[hi];
+            float *H = build_hadamard_full(hn);
+            if (H == nullptr) {
+                printf("refmt selftest (hadamard %u): BUILD FAIL\n", hn);
+                hfail = 1;
+                continue;
+            }
+            // entries must be exactly ±1 and orthogonality must hold
+            double worst_orth = 0.0;
+            int bad_entry = 0;
+            for (uint32_t i = 0; i < hn && !bad_entry; i++) {
+                for (uint32_t j = 0; j < hn; j++) {
+                    if (H[(size_t)i * hn + j] != 1.0f && H[(size_t)i * hn + j] != -1.0f) {
+                        bad_entry = 1;
+                        break;
+                    }
+                }
+            }
+            // row-dot products (O(n^3), few seconds total for all sizes)
+            float *row = (float *)malloc((size_t)hn * 4u);
+            for (uint32_t i = 0; i < hn && !bad_entry; i++) {
+                double dmax = 0.0;
+                for (uint32_t j = 0; j < hn; j++) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < hn; c++) {
+                        acc += (double)H[(size_t)i * hn + c] * (double)H[(size_t)j * hn + c];
+                    }
+                    const double expect = (i == j) ? (double)hn : 0.0;
+                    dmax = fmax(dmax, fabs(acc - expect));
+                }
+                worst_orth = fmax(worst_orth, dmax);
+            }
+            free(row);
+            free(H);
+            printf("refmt selftest (hadamard %u): max|HH^T - nI|=%.3g %s\n", hn,
+                   worst_orth, (!bad_entry && worst_orth < 1e-6) ? "PASS" : "FAIL");
+            if (bad_entry || worst_orth >= 1e-6) hfail = 1;
+        }
+
+        // factorized Kronecker multiplies vs naive dense-H reference, and
+        // apply_rht vs the direct effective-weight formula (as matrix ops:
+        // T_a = W @ H_n, T_b = H_m^T @ T_a, scale by signs — O(mn² + m²n))
+        {
+            const uint32_t cases[][2] = {{8u, 2304u},  {64u, 72u},   {128u, 2304u},
+                                         {16u, 96u},   {12u, 1152u}, {8u, 3072u}};
+            int kfail = 0;
+            for (uint32_t ci = 0; ci < 6u; ci++) {
+                const uint32_t m = cases[ci][0], n = cases[ci][1];
+                uint32_t ar, br;
+                float *A, *B;
+                if (hadamard_factors(n, &ar, &br, &A, &B) != 0) continue;
+                float *H = build_hadamard_full(n);
+                // scratch big enough for the square left-side test (n×n)
+                const size_t big = (size_t)(m > n ? m : n) * n;
+                float *W = (float *)malloc((size_t)m * n * 4u);
+                float *T1 = (float *)malloc(big * 4u);
+                float *T2 = (float *)malloc((size_t)m * n * 4u);
+                float *y1 = (float *)malloc(big * 4u);
+                float *y2 = (float *)malloc(big * 4u);
+                double worst_r = 0.0, worst_l = 0.0, worst_h = 0.0;
+                uint32_t seed = 12345u + ci;
+                for (uint32_t x = 0; x < m * n; x++) {
+                    seed = seed * 1664525u + 1013904223u;
+                    W[x] = (float)(seed % 2000u) / 1000.0f - 1.0f;
+                }
+                // right: kron vs naive W @ H
+                kron_right(W, m, ar, br, A, B, T1, y1, y2);
+                for (uint32_t i = 0; i < m; i++) {
+                    for (uint32_t j = 0; j < n; j++) {
+                        float acc = 0.0f;
+                        for (uint32_t c = 0; c < n; c++) {
+                            acc += W[(size_t)i * n + c] * H[(size_t)c * n + j];
+                        }
+                        worst_r = fmax(worst_r, (double)fabsf(acc - T1[(size_t)i * n + j]));
+                    }
+                }
+                // left: kron vs naive H^T @ W (square input only: kron_left
+                // requires the row count to equal ar·br = n)
+                if (n <= 1200u) {
+                    float *Ws = (float *)malloc((size_t)n * n * 4u);
+                    uint32_t sd2 = 777u + ci;
+                    for (uint32_t x = 0; x < (size_t)n * n; x++) {
+                        sd2 = sd2 * 1664525u + 1013904223u;
+                        Ws[x] = (float)(sd2 % 2000u) / 1000.0f - 1.0f;
+                    }
+                    memset(T1, 0, big * 4u);
+                    kron_left(Ws, ar, br, n, A, B, T1, y1, y2);
+                    for (uint32_t i = 0; i < n; i++) {
+                        for (uint32_t j = 0; j < n; j++) {
+                            float acc = 0.0f;
+                            for (uint32_t c = 0; c < n; c++) {
+                                acc += H[(size_t)c * n + i] * Ws[(size_t)c * n + j];
+                            }
+                            worst_l = fmax(worst_l,
+                                         (double)fabsf(acc - T1[(size_t)i * n + j]));
+                        }
+                    }
+                    free(Ws);
+                }
+                // apply_rht vs the direct formula as matrix ops
+                float *si = (float *)malloc((size_t)n * 4u);
+                float *so = (float *)malloc((size_t)m * 4u);
+                float *Hm = (m == n) ? H : build_hadamard_full(m);
+                for (uint32_t j = 0; j < n; j++) si[j] = ((j % 3u) == 0u) ? -1.0f : 1.0f;
+                for (uint32_t i = 0; i < m; i++) so[i] = ((i % 5u) == 0u) ? -1.0f : 1.0f;
+                memcpy(T2, W, (size_t)m * n * 4u);
+                apply_rht(T2, m, n, si, so);
+                // reference: T1 = (W @ H_n) · diag(si) / sqrt(n)
+                const float isn = 1.0f / sqrtf((float)n);
+                for (uint32_t i = 0; i < m; i++) {
+                    for (uint32_t j = 0; j < n; j++) {
+                        float acc = 0.0f;
+                        for (uint32_t c = 0; c < n; c++) {
+                            acc += W[(size_t)i * n + c] * H[(size_t)c * n + j];
+                        }
+                        T1[(size_t)i * n + j] = acc * si[j] * isn;
+                    }
+                }
+                // y1 = H_m^T @ T1, expect = y1 · diag(so) / sqrt(m)
+                uint32_t arm, brm;
+                float *Am, *Bm;
+                if (hadamard_factors(m, &arm, &brm, &Am, &Bm) == 0) {
+                    const float ism = 1.0f / sqrtf((float)m);
+                    for (uint32_t i = 0; i < m; i++) {
+                        for (uint32_t j = 0; j < n; j++) {
+                            float acc = 0.0f;
+                            for (uint32_t c = 0; c < m; c++) {
+                                acc += Hm[(size_t)c * m + i] * T1[(size_t)c * n + j];
+                            }
+                            const float expect = acc * so[i] * ism;
+                            worst_h = fmax(worst_h,
+                                         (double)fabsf(expect - T2[(size_t)i * n + j]));
+                        }
+                    }
+                    free(Am);
+                    free(Bm);
+                }
+                free(A); free(B); free(H);
+                if (Hm != H) free(Hm);
+                free(W); free(T1); free(T2); free(y1); free(y2); free(si); free(so);
+                const double worst = fmax(worst_r, fmax(worst_l, worst_h));
+                printf("refmt selftest (kron %ux%u): right=%.3g left=%.3g rht=%.3g %s\n",
+                       m, n, worst_r, worst_l, worst_h,
+                       worst < 1e-3 ? "PASS" : "FAIL");
+                if (worst >= 1e-3) kfail = 1;
+            }
+            hfail |= kfail;
+        }
+        return hfail ? 1 : 0;
     }
 
     if (strcmp(argv[1], "convert") == 0) {

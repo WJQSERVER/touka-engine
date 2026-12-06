@@ -12,22 +12,21 @@ option(TOUKA_PLUGIN_ONLY
        "Build backend plugins only — no C23 host targets (used by the cuda-gate CI)" OFF)
 
 # ---------------------------------------------------------------------------
-# D1 (plan v1.1): hard-lock LLVM/Clang >= 23 for the C23 host code. The CUDA
-# plugin is nvcc-owned (charter §2.1) and excluded via TOUKA_PLUGIN_ONLY, so
-# the cuda-gate container needs no clang toolchain.
+# D1 (plan v1.1): hard-lock LLVM/Clang >= 23 for ALL C compilation (host tools
+# included), plugin-only builds alike — gcc is not an accepted toolchain
+# anywhere. The CUDA plugin itself is nvcc-owned (charter §2.1); the CI gate
+# container installs clang-23 so even plugin-only builds honor the lock.
 # ---------------------------------------------------------------------------
-if(NOT TOUKA_PLUGIN_ONLY)
-    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
-        message(FATAL_ERROR
-            "touka-engine requires LLVM/Clang as the C compiler (found '${CMAKE_C_COMPILER_ID}'). "
-            "MSVC cl.exe is not supported by the charter.")
-    endif()
-    if(CMAKE_C_COMPILER_VERSION VERSION_LESS 23)
-        message(FATAL_ERROR
-            "touka-engine hard-locks Clang >= 23 (found ${CMAKE_C_COMPILER_VERSION}). "
-            "Linux: wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23 ; "
-            "Windows: clang+llvm-23.1.0-x86_64-pc-windows-msvc.tar.xz from llvm-project releases.")
-    endif()
+if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR
+        "touka-engine requires LLVM/Clang as the C compiler (found '${CMAKE_C_COMPILER_ID}'). "
+        "MSVC cl.exe is not supported by the charter.")
+endif()
+if(CMAKE_C_COMPILER_VERSION VERSION_LESS 23)
+    message(FATAL_ERROR
+        "touka-engine hard-locks Clang >= 23 (found ${CMAKE_C_COMPILER_VERSION}). "
+        "Linux: wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23 ; "
+        "Windows: clang+llvm-23.1.0-x86_64-pc-windows-msvc.tar.xz from llvm-project releases.")
 endif()
 
 set(CMAKE_C_STANDARD 23)

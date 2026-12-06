@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Fast local pre-flight before any Colab run.
 #
-# Colab T4 builds the plugin-only targets with the *system gcc* (not clang-23),
-# so a C23 construct that clang accepts can still break the GPU run. This script
-# compiles every plugin validation tool with both compilers and runs the nvcc
-# sm_75 gate, in seconds. Catching it here costs nothing; catching it on T4 costs
-# a Colab session and several minutes of quota.
+# Toolchain policy: clang-23 C23 hard lock (no gcc anywhere). This script
+# compiles every plugin validation tool with clang-23 and runs the nvcc sm_75
+# gate, in seconds. Catching it here costs nothing; catching it on T4 costs a
+# Colab session and several minutes of quota.
 #
 # IMPORTANT: this script must never download model weights or repo files. Real
 # model data (the Inkling2-Mini HF repo) is fetched only inside a Colab VM, via
@@ -28,20 +27,9 @@ tools=(
     tools/k8v4_test.c
 )
 
-echo "== C host tools: clang-23 =="
+echo "== C host tools: clang-23 (C23) =="
 for f in "${tools[@]}"; do
     if clang-23 -std=c23 -O2 -Wall -Wextra -Werror -Iinclude -c "$f" -o /tmp/pf_clang.o 2>/tmp/pf_err; then
-        echo "  ok   $f"
-    else
-        echo "  FAIL $f"
-        head -5 /tmp/pf_err
-        fails=$((fails + 1))
-    fi
-done
-
-echo "== C host tools: gcc (Colab toolchain) =="
-for f in "${tools[@]}"; do
-    if gcc -std=c2x -O2 -Wall -Wextra -Werror -Iinclude -c "$f" -o /tmp/pf_gcc.o 2>/tmp/pf_err; then
         echo "  ok   $f"
     else
         echo "  FAIL $f"

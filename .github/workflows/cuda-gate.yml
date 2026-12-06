@@ -28,17 +28,25 @@ jobs:
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu24.04
     steps:
-      - name: Install tooling (git/ninja/cmake in container)
+      - name: Install tooling (git/ninja/cmake/clang-23 in container)
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ninja-build cmake binutils ca-certificates
+          apt-get install -y --no-install-recommends git ninja-build cmake binutils ca-certificates wget xz-utils
+          # Clang-23 hard lock: the gate container installs the same LLVM
+          # 23.1.0 release the Colab pipelines use, so every C compile (host
+          # tools included) runs under clang-23 — never gcc.
+          wget -q https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.0/LLVM-23.1.0-Linux-X64.tar.xz -O /tmp/llvm.tar.xz
+          mkdir -p /opt/llvm23
+          tar -xJf /tmp/llvm.tar.xz -C /opt/llvm23 --strip-components=1
+          rm -f /tmp/llvm.tar.xz
+          echo "/opt/llvm23/bin" >> "$GITHUB_PATH"
           nvcc --version
-          cmake --version
+          clang-23 --version
 
       - uses: actions/checkout@v7
 
-      - name: "Configure (plugin-only: nvcc owns the CUDA target; no clang needed)"
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
+      - name: "Configure (plugin-only, C compiler hard-locked to clang-23)"
+        run: cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang-23 -DCMAKE_BUILD_TYPE=Release -DTOUKA_PLUGIN_ONLY=ON -DTOUKA_BUILD_CUDA=ON -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
 
       # Fast compile-only pass: catches identifier/typo errors in kernels no
       # target references (nvcc has no -fsyntax-only; compile to a temp object).
