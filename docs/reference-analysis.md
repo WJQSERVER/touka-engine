@@ -124,6 +124,22 @@ H = S + I  (维度 q+1)
 | **ht hash** | `(state × golden) >> shift` | ✗ | ⚠️ 修正 |
 | **NVFP4** | E2M1 × E4M3 × outer（低 nibble first） | ✗ | 可后续 |
 
+## 2a. 官方仓库张量布局（T4 实测，2026-12-06）
+
+safetensors header dump 确认的实际组织方式（与早期假设的差异）：
+
+| 项 | 实际布局 |
+|---|---|
+| **trellis LUT** | **全局** `luts.safetensors`（F16）：`ht2 [512,4]`、`ht3 [1024,2]`、`rtr2/3/4 [4096]`、`nvfp4_e2m1 [16]`、`nvfp4_e4m3 [256]`。层内**没有** `{tensor}_levels`（只有 lm* 层有） |
+| **scales** | **全部 F16**（层/头/专家一致），F32 读入 = 垃圾值 |
+| **signs_in** | F16：attention 投影每投影一个；专家按方向组共享（`dn_signs_in [1152]`、`gu_signs_in [2304]`） |
+| **signs_out** | I8，仅 out_rot=true 的投影（层 0：v_proj、rel_pos_bias） |
+| **层内 linears** | meta.json 的 `linears` 仅 6 个 attention 投影；专家在顶层 `experts` key |
+| **专家张量** | 按（方向，格式）分组堆叠 U32：`dn_ht2 [46,2304,72]`（46 个 down 专家）、`dn_ht3 [10,2304,108]`、`gu_ht2 [56,2304,144]`；wpr 对应 n×k/32 |
+| **head 块** | 混合格式：b0-b4 = lm8/lm6（F32 levels [256]/[64]），b5/b6/b7 = **rtr4/rtr3/rtr2**（无 levels，用全局 LUT） |
+| **lm codes** | U8 byte-packed；trellis codes 是 U32 word 流 |
+| **层 0 格式分布** | q/o/o_gate = rtr4，k = ht3（hash ✓），v = lm6（out_rot），rel_pos_bias = lm8（out_rot） |
+
 ## 3. touka-engine 差异清单
 
 | # | 项 | touka 现状 | 官方正确做法 | 影响 |
