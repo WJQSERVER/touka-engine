@@ -437,6 +437,7 @@ static void kron_right(const float *W, uint32_t m, uint32_t ar, uint32_t br,
                        float *y2) {
     const uint32_t n = ar * br;
     // y1[(r·ar+i)][j] = Σ_c W[r][i·br+c] · B[c][j]
+    // B entries are exactly ±1 (Hadamard): use add/sub — same result, no mul
     for (uint32_t r = 0; r < m; r++) {
         for (uint32_t i = 0; i < ar; i++) {
             const float *wrow = W + (size_t)r * n + (size_t)i * br;
@@ -444,7 +445,8 @@ static void kron_right(const float *W, uint32_t m, uint32_t ar, uint32_t br,
             for (uint32_t j = 0; j < br; j++) {
                 float acc = 0.0f;
                 for (uint32_t c = 0; c < br; c++) {
-                    acc += wrow[c] * B[(size_t)c * br + j];
+                    const float b = B[(size_t)c * br + j];
+                    acc += (b > 0.0f) ? wrow[c] : -wrow[c];
                 }
                 y1row[j] = acc;
             }
@@ -464,9 +466,10 @@ static void kron_right(const float *W, uint32_t m, uint32_t ar, uint32_t br,
         for (uint32_t i = 0; i < ar; i++) {
             for (uint32_t j = 0; j < br; j++) {
                 const float *y2row = y2 + ((size_t)r * br + j) * ar;
+                const float *arow = A + (size_t)i * ar;
                 float acc = 0.0f;
                 for (uint32_t k = 0; k < ar; k++) {
-                    acc += y2row[k] * A[(size_t)i * ar + k];
+                    acc += (arow[k] > 0.0f) ? y2row[k] : -y2row[k];
                 }
                 T[(size_t)r * n + (size_t)i * br + j] = acc;
             }
@@ -485,7 +488,9 @@ static void kron_left(const float *W, uint32_t ar, uint32_t br, uint32_t n,
             for (uint32_t c = 0; c < n; c++) {
                 float acc = 0.0f;
                 for (uint32_t t2 = 0; t2 < br; t2++) {
-                    acc += W[((size_t)i2 * br + t2) * n + c] * B[(size_t)t2 * br + t];
+                    const float w = W[((size_t)i2 * br + t2) * n + c];
+                    const float b = B[(size_t)t2 * br + t];
+                    acc += (b > 0.0f) ? w : -w;
                 }
                 v[((size_t)i2 * br + t) * n + c] = acc;
             }
@@ -497,7 +502,9 @@ static void kron_left(const float *W, uint32_t ar, uint32_t br, uint32_t n,
             for (uint32_t c = 0; c < n; c++) {
                 float acc = 0.0f;
                 for (uint32_t i2 = 0; i2 < ar; i2++) {
-                    acc += A[(size_t)i2 * ar + i] * v[((size_t)i2 * br + t) * n + c];
+                    const float a = A[(size_t)i2 * ar + i];
+                    const float x = v[((size_t)i2 * br + t) * n + c];
+                    acc += (a > 0.0f) ? x : -x;
                 }
                 t2[((size_t)i * br + t) * n + c] = acc;
             }
@@ -1564,6 +1571,11 @@ int main(int argc, char **argv) {
                                          const char *out_safetensors, const char *out_manifest_line);
             char out_st[512];
             snprintf(out_st, sizeof(out_st), "%s/layer_%02u.safetensors", outdir, layer);
+            struct stat ex_st;
+            if (stat(out_st, &ex_st) == 0 && ex_st.st_size > 0) {
+                fprintf(stderr, "refmt: layer %02u output exists, skipping (resume)\n", layer);
+                continue;
+            }
             // The worker appends one JSON object describing this layer's linears
             // to out_manifest_line; it also returns the number of linears written.
             char manifest_line[8192];
