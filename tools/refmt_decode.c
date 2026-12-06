@@ -28,6 +28,7 @@
 #include <string.h>
 
 #define PACK_MAGIC 0x51385154u
+#define HASH_MULT_U32 0x9E3779B1u
 #define PACK_HDR_BYTES 64u
 
 typedef struct {
@@ -204,108 +205,136 @@ static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
 
 // ---------- decoders -----------------------------------------------------------
 
-// Unified k-bit decoder.
-//
-// Confirmed from the real repo (2026-12-04, layer_00_packed.safetensors):
-//   - lm8/lm6 ship codes as U8  : direct k-bit values, byte-packed, MSB-first.
-//   - rtr4/ht3 ship codes as U32: k-bit LEVEL INDICES into the fmt's `levels`
-//     table (e.g. rtr4 -> 256 entries, ht3 -> 1024), packed 32-bit words wide.
-//   - `signs_in` / `signs_out` are separate F16/I8 tensors applied per column /
-//     per row (the "rot" in rtr = rotational sign trick).
-//   - `scales` is per-row F16.
-// Bit order within a word is MSB-first: element c occupies bits
-// [c*k, c*k + k) of the concatenated stream, word (c*k/32), shift (c*k%32)
-// read from the high end of that word.
-static void decode_kbits(const void *codes, int is_u32, const float *levels,
-                         const float *signs_in, const signed char *signs_out,
-                         const float *scales, uint32_t m, uint32_t n, uint32_t k,
-                         int has_levels, float *out) {
-    const uint32_t nlevels = 1u << k;
+// ---- Trellis decoder (rtr*, ht*) ------------------------------------------------
+// 12-bit state windows over the packed bitstream, mapped through the LUT.
+// Official semantics from runtime_cuda/inkling/formats.py:
+//   state(group ending at col last) = ((w[bp>>5] | w[(bp>>5)+1]<<32) >> (bp&31)) & 4095
+//   bp = (n-1-last)*k
+//   rtr*: lut_idx = state
+//   ht*:  lut_idx = (state * 0x9E3779B1 mod 2^32) >> (32 - log2(K))
+//   values = lut[lut_idx * g + t] for t=0..g-1 within the group
+// codes: uint32 words (from safetensors U32 tensor), little-endian.
+static void decode_trellis(const void *codes, const float *lut,
+                           const float *scales, const float *signs_in,
+                           uint32_t m, uint32_t n, uint32_t k, uint32_t g,
+                           uint32_t K, uint32_t hash_mult, float *out) {
+    const uint32_t words_per_row = (n * k + 31u) / 32u;
+    const uint32_t n_groups = n / g;
+    // hash shift: how many bits to discard from the 32-bit hash product
+    uint32_t hash_shift = 0;
+    if (hash_mult != 0) {
+        uint32_t lk = 0;
+        for (uint32_t t = K; t > 1; t >>= 1) lk++;
+        hash_shift = 32u - lk;
+    }
+    const uint32_t *w = (const uint32_t *)codes;
+
     for (uint32_t r = 0; r < m; r++) {
-        // row start in the flat bit stream
-        uint64_t row_bit0 = (uint64_t)r * n * k;
-        for (uint32_t c = 0; c < n; c++) {
-            const uint64_t bitpos = row_bit0 + (uint64_t)c * k;
-            uint32_t v;
-            if (is_u32) {
-                const uint32_t word_idx = (uint32_t)(bitpos / 32u);
-                const uint32_t hi = 31u - (uint32_t)(bitpos % 32u); // MSB-first
-                const uint32_t *w = (const uint32_t *)codes;
-                if (hi + 1u >= k) {
-                    v = (w[word_idx] >> (hi + 1u - k)) & ((1u << k) - 1u);
-                } else {
-                    // value straddles two words
-                    const uint32_t lo = hi + 1u;
-                    const uint32_t high_part = w[word_idx] & ((1u << lo) - 1u);
-                    const uint32_t low_bits = k - lo;
-                    v = (high_part << low_bits) |
-                        (w[word_idx + 1u] >> (32u - low_bits));
-                }
+        const uint32_t *row = w + (size_t)r * words_per_row;
+        const float scale = scales[r];
+        for (uint32_t grp = 0; grp < n_groups; grp++) {
+            // last column of this group
+            const uint32_t last = grp * g + (g - 1u);
+            // bit position of the state window start (MSB-first layout)
+            const uint64_t bp = (uint64_t)(n - 1u - last) * k;
+            const uint32_t wi = (uint32_t)(bp >> 5);
+            const uint32_t off = (uint32_t)(bp & 31);
+            // read 64-bit window (two uint32 words, sentinel zero past end)
+            const uint32_t w0 = (wi < words_per_row) ? row[wi] : 0u;
+            const uint32_t w1 = (wi + 1u < words_per_row) ? row[wi + 1u] : 0u;
+            const uint64_t pair = (uint64_t)w0 | ((uint64_t)w1 << 32);
+            const uint32_t state = (uint32_t)((pair >> off) & 4095u);
+
+            // LUT index: direct (rtr) or hashed (ht)
+            uint32_t lut_idx;
+            if (hash_mult != 0) {
+                lut_idx = (uint32_t)(((uint64_t)state * hash_mult) >> hash_shift);
             } else {
-                const uint32_t byte_idx = (uint32_t)(bitpos / 8u);
-                const uint32_t hi = 7u - (uint32_t)(bitpos % 8u);
-                const unsigned char *b = (const unsigned char *)codes;
-                if (hi + 1u >= k) {
-                    v = ((uint32_t)b[byte_idx] >> (hi + 1u - k)) & ((1u << k) - 1u);
-                } else {
-                    const uint32_t lo = hi + 1u;
-                    const uint32_t high_part = (uint32_t)b[byte_idx] & ((1u << lo) - 1u);
-                    const uint32_t low_bits = k - lo;
-                    v = (high_part << low_bits) |
-                        ((uint32_t)b[byte_idx + 1u] >> (8u - low_bits));
+                lut_idx = state;
+            }
+
+            // LUT is [K, g]: entry lut_idx has g values
+            // (LUT stored as flat float array, K*g entries)
+            const float *lut_row = lut + (size_t)lut_idx * g;
+            for (uint32_t t = 0; t < g && (grp * g + t) < n; t++) {
+                const uint32_t col = grp * g + t;
+                float val = lut_row[t] * scale;
+                if (signs_in != nullptr) {
+                    val *= signs_in[col];
                 }
+                out[(size_t)r * n + col] = val;
             }
-            float val;
-            if (has_levels && levels != nullptr && v < nlevels) {
-                val = levels[v];
-            } else {
-                // lm*: signed k-bit two's complement
-                const int32_t sign = 1 << (k - 1);
-                int32_t sv = (int32_t)v;
-                if (sv & sign) {
-                    sv -= (int32_t)(1u << k);
-                }
-                val = (float)sv;
-            }
-            // per-column sign flip (signs_in) and per-row sign flip (signs_out)
-            if (signs_in != nullptr) {
-                val *= signs_in[c];
-            }
-            if (signs_out != nullptr) {
-                val *= (float)signs_out[r];
-            }
-            out[(size_t)r * n + c] = val * scales[r];
         }
     }
 }
 
-// lm*: byte-packed k-bit codes, MSB-first within each byte.
-static void decode_lm(const unsigned char *codes, const float *scales, uint32_t m,
-                      uint32_t n, uint32_t k, float *out) {
-    const uint32_t row_bytes = (n * k + 7u) / 8u;
-    const uint32_t kbits = k;
+// ---- Lloyd-Max decoder (lm6, lm8) ----------------------------------------------
+// k-bit indices, LSB-first byte packing (lm6: 4 indices in 3 bytes).
+// values = levels[idx] * row_scale
+static void decode_lm_fmt(const void *codes, const float *levels,
+                          const float *scales, const float *signs_in,
+                          uint32_t m, uint32_t n, uint32_t k, float *out) {
+    const unsigned char *c = (const unsigned char *)codes;
+
     for (uint32_t r = 0; r < m; r++) {
-        const unsigned char *row = codes + (size_t)r * row_bytes;
-        for (uint32_t c = 0; c < n; c++) {
-            // bit position of element c: c*k bits from the row start
-            const uint64_t bitpos = (uint64_t)c * kbits;
-            const uint32_t byte = (uint32_t)(bitpos / 8u);
-            const uint32_t shift = (uint32_t)(bitpos % 8u);
-            uint32_t v = (uint32_t)row[byte] >> shift;
-            if (shift + kbits > 8u) {
-                v |= (uint32_t)row[byte + 1u] << (8u - shift);
+        const float scale = scales[r];
+        if (k == 8) {
+            // lm8: 1 byte per index, direct
+            const uint8_t *row = c + (size_t)r * n;
+            for (uint32_t col = 0; col < n; col++) {
+                const uint32_t uidx = row[col];
+                const int32_t sidx = (uidx & 0x80u) ? (int32_t)uidx - 256 : (int32_t)uidx;
+                float val = (float)(levels != nullptr ? levels[uidx] : (float)sidx) * scale;
+                if (signs_in != nullptr) val *= signs_in[col];
+                out[(size_t)r * n + col] = val;
             }
-            v &= (kbits >= 32u) ? 0xFFFFFFFFu : ((1u << kbits) - 1u);
-            // signed: two's complement in k bits
-            const int32_t sign = 1u << (kbits - 1u);
-            int32_t sv = (int32_t)v;
-            if (sv & sign) {
-                sv -= (int32_t)(1u << kbits);
+        } else if (k == 6) {
+            // lm6: 4 indices per 3 bytes (v = b0 | b1<<8 | b2<<16)
+            const size_t row_bytes = (size_t)n * 6u / 8u; // = n*3/4
+            const unsigned char *row = c + (size_t)r * row_bytes;
+            for (uint32_t grp = 0; grp * 4u < n; grp++) {
+                const size_t base = (size_t)grp * 3u;
+                const uint32_t v = (uint32_t)row[base] |
+                                   ((uint32_t)row[base + 1u] << 8) |
+                                   ((uint32_t)row[base + 2u] << 16);
+                for (uint32_t t = 0; t < 4u && grp * 4u + t < n; t++) {
+                    const uint32_t col = grp * 4u + t;
+                    const uint32_t idx = (v >> (t * 6u)) & 63u;
+                    const int32_t sidx = (idx & 32u) ? (int32_t)idx - 64 : (int32_t)idx;
+                    float val = (float)(levels != nullptr ? levels[idx] : (float)sidx) * scale;
+                    if (signs_in != nullptr) val *= signs_in[col];
+                    out[(size_t)r * n + col] = val;
+                }
             }
-            out[(size_t)r * n + c] = (float)sv * scales[r];
+        } else if (k == 4) {
+            // lm4: 2 indices per byte, low nibble first
+            const size_t row_bytes = (size_t)n / 2u;
+            const unsigned char *row = c + (size_t)r * row_bytes;
+            for (uint32_t col = 0; col < n; col++) {
+                const uint32_t idx = (col % 2u == 0u)
+                    ? (row[col / 2u] & 0x0Fu)
+                    : (row[col / 2u] >> 4);
+                float val = (levels != nullptr ? levels[idx] : (float)idx) * scale;
+                if (signs_in != nullptr) val *= signs_in[col];
+                out[(size_t)r * n + col] = val;
+            }
         }
     }
 }
+
+// ---- RHT (Randomized Hadamard Transform) ----------------------------------------
+// H = A ⊗ B (Kronecker product), computed from the Sylvester/Paley construction.
+// For the factorized application: rht(x) = (A @ (x*signs).reshape(ar, br) @ B.T) / √n
+// We store the full H matrix for simplicity (n ≤ 3072, so H is ≤ 36 MB fp32).
+
+// Build the full Hadamard matrix for size n using the official construction.
+// Returns a malloc'd n×n fp32 matrix (row-major), or nullptr on failure.
+
+
+// Apply RHT: out = H @ (x * signs) / sqrt(n)  (in-place on device or host)
+
+
+
 
 static int fmt_kbits(const char *fmt) {
     // lm8/lm6: direct signed k-bit values (U8 stream)
@@ -499,8 +528,26 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
         const float *sinp = have_sin ? (const float *)sin.data : nullptr;
         const signed char *soutp = have_sout ? (const signed char *)sout.data : nullptr;
         float *W = xmalloc((size_t)L->m * L->n * 4);
-        decode_kbits(tc.data, tc.is_u32, lvp, sinp, soutp, (const float *)sc.data,
-                     L->m, L->n, (uint32_t)kb, have_levels, W);
+        // dispatch based on format type: trellis (rtr/ht) or lm
+        if (L->fmt[0] == 'r' || L->fmt[0] == 'h') {
+            uint32_t g = L->g > 0 ? L->g : 1u;
+            uint32_t K = L->K > 0 ? L->K : 4096u;
+            uint32_t hash_mult = (L->fmt[0] == 'h') ? 0x9E3779B1u : 0u;
+            decode_trellis(tc.data, lvp, (const float *)sc.data,
+                          sinp, L->m, L->n, kb, g, K, hash_mult, W);
+        } else {
+            decode_lm_fmt(tc.data, lvp, (const float *)sc.data,
+                         sinp, L->m, L->n, (uint32_t)kb, W);
+        }
+        // apply signs_out if present
+        if (have_sout && soutp != nullptr) {
+            for (uint32_t r = 0; r < L->m; r++) {
+                const float so = (float)((const signed char *)soutp)[r];
+                for (uint32_t c = 0; c < L->n; c++) {
+                    W[(size_t)r * L->n + c] *= so;
+                }
+            }
+        }
 
         // requantize to touka packed int8: [64B hdr][M*K int8][M fp32 scales]
         const size_t codes8 = (size_t)L->m * L->n;
@@ -697,8 +744,14 @@ int refmt_head_decode(const char *st_path, const char *meta_path,
         const uint32_t k = levels[i].k;
         const int is_u32 = (tc.is_u32 != 0);
         float *W = xmalloc((size_t)rows * HIDDEN * 4u);
-        decode_kbits(tc.data, is_u32, (const float *)lv.data, sinp, nullptr,
-                     (const float *)sc.data, rows, HIDDEN, k, 1, W);
+        if (is_u32) {
+            // trellis format (rtr/ht): no hash for head levels
+            decode_trellis(tc.data, (const float *)lv.data, (const float *)sc.data,
+                          sinp, rows, HIDDEN, k, 1, 4096, 0, W);
+        } else {
+            decode_lm_fmt(tc.data, (const float *)lv.data, (const float *)sc.data,
+                         sinp, rows, HIDDEN, k, W);
+        }
         // requantize to int8 into the output at row_base
         for (uint32_t r = 0; r < rows; r++) {
             float amax = 0.0f;
@@ -754,7 +807,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "selftest") == 0) {
         // Round-trip: encode synthetic weights with the lm8 rule, decode, compare.
-        const uint32_t M = 64, N = 2304, K = 8;
+        const uint32_t M = 64, N = 2304;
         float *w = xmalloc((size_t)M * N * 4);
         const size_t row_bytes = N;
         unsigned char *codes = xmalloc((size_t)M * row_bytes);
@@ -781,7 +834,7 @@ int main(int argc, char **argv) {
             }
         }
         float *got = xmalloc((size_t)M * N * 4);
-        decode_lm(codes, scales, M, N, K, got);
+        decode_lm_fmt(codes, nullptr, scales, nullptr, M, N, 8, got);
         // The assertion is about the BIT semantics, not about quantization
         // being lossless: decode(code, scale) must reproduce code*scale exactly
         // (int8 quantization itself carries up to 1/127 of rounding error, and
