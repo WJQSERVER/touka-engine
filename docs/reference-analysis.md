@@ -61,23 +61,38 @@ state = (pair >> off) & 4095    # 12-bit state
 
 ### 1.5 signs_in / signs_out 语义
 
-- **signs_in**：输入侧 RHT 的对角符号向量，`x × signs_in` 后做 RHT
-- **signs_out**：输出侧 RHT 的符号，仅当 `meta.out_rot = true` 时存在
-- **experts/lm_head**：只用 signs_in（输入旋转），无输出旋转
+- **signs_in**：输入侧 RHT 的对角符号向量，`x × signs_in` 后做 RHT（所有 packed linear 无条件存在，F16 [n]）
+- **signs_out**：输出侧 RHT 的符号，仅当 `meta.out_rot = true` 时存在（I8 [m]）
+- **experts/lm_head**：只用 signs_in（输入旋转），无输出旋转（head 每个 b0..b7 块有独立 `b{kb}_signs_in`）
 - 5 个 attention 投影（q/k/v/rel/o_gate）共享一次 `rht_in_stack` 但各有独立 signs_in
+- **signs 不进入解码值 Q**——它们只出现在旋转矩阵 R_in/R_out 中（2026-12-06 从 packed_modules.py 确认）
 
-### 1.6 RHT（Randomized Hadamard Transform）——**关键缺失**
+### 1.6 RHT（Randomized Hadamard Transform）——**已实现（converter 烘焙）**
 
 **数学**：
 ```
 R_in = H @ diag(signs_in) / √n
-rht_in(x) = (H @ diag(signs_in) @ x) / √n     # 输入旋转
-rht_out(y) = (H @ y) * signs_out / √m          # 输出旋转
+rht_in(x) = x @ R_in.T = (x·signs_in) @ H / √n     # 输入旋转
+rht_out(y) = y @ R_out = (y @ H) * signs_out / √m  # 输出旋转
+W_eff = R_outᵀ @ Q @ R_in = diag(so)·H_m·Q·H_n·diag(si) / √(m·n)
 ```
-H = A ⊗ B（Kronecker 积）：
-- n=2304：分解为 Sylvester(2^8=256) ⊗ Paley(10)（p-1=9 非 prime≡3，试更小因子）
-- n=3072：Sylvester(2^10=1024) ⊗ Paley(4)（p=3, p-1=2）
-- n=1152：Sylvester(2^7=128) ⊗ Paley(10)
+H = A ⊗ B（Kronecker 积），因子搜索 = 从高位向下的**第一个**满足条件的 2^a·p 分解：
+- n=2304 = 2⁵·72：Sylvester(32) ⊗ Paley(71)（阶 72；2⁸·9 不满足条件！）
+- n=3072 = 2⁸·12：Sylvester(256) ⊗ Paley(11)
+- n=1152 = 2⁴·72：Sylvester(16) ⊗ Paley(71)
+- Paley(q)：χ(0)=0（对角由 +I 补足 1），核心 χ((j−i) mod q)，q≡3 (mod 4) 时**非对称**
+
+**touka 实现决策（`6c06065`）**：在 converter 中把 RHT 烘焙进权重
+（`W_eff = R_outᵀ Q R_in`，int8 重量化吸收旋转），forward 路径零改动、
+42.6 tok/s 不变。理由：我们的 packed int8 已物化权重，烘焙无额外显存成本；
+运行时 RHT 则需要新 CUDA kernel（FWHT + Kronecker）且每 token 多 ~120 次 launch。
+int8 重量化误差（~0.4%）远小于 1-4 bit 码本误差，数值无损。
+
+**实现要点**（tools/refmt_decode.c）：
+- `hadamard_factors`：返回因子**维度**（2^a × p），非指数（曾因此全错）
+- `kron_right/kron_left`：O(n²(a+b)) 分解乘法，比稠密 H 快 ~22×（Colab 2-vCPU 可行）
+- selftest：因子级 + 全 H 正交性、kron-vs-naive、apply_rht vs 直接公式——16/16 PASS
+
 
 **effective_weight = R_out^T @ Q @ R_in**（量化的 Q 在旋转基中，需乘 R 才得实际权重）
 
@@ -123,20 +138,25 @@ H = S + I  (维度 q+1)
 
 ## 4. 优先行动
 
-### P0：RHT 实现（数值正确性必需）
-- Hadamard 矩阵分解（Sylvester/Paley for n=2304, 3072, 1152）
-- CUDA FWHT kernel（warp-shuffle + 共享内存）
-- forward_layer 中在每个 linear 的 gemv 前后调用 rht_in/rht_out
+### P0：RHT 实现 — ✅ 已完成（`6c06065`，converter 烘焙方案）
+- Hadamard 因子搜索 + Paley/Sylvester 构造（2304/3072/1152 正交性验证通过）
+- Kronecker 分解乘法（kron_right/kron_left，~22× 提速）
+- layer + head 解码器接线；signs 只在旋转矩阵中
+- 待 Colab T4 验证：端到端输出应为真实 token（不再乱码）
 
-### P1：ht hash 修正
+### P1：ht hash 修正 — ✅ 已完成（`19f4d27`）
 - 斐波那契哈希：`(state × 0x9E3779B1 mod 2³²) >> (32 − log2(K))`
-- 1 行代码改动
 
-### P2：lm6 打包修正
-- 3-byte 分组解码（非 MSB-first 位流）
+### P2：lm6 打包修正 — ✅ 已完成（`19f4d27`）
+- 3-byte 分组、4-index LSB-first 解码
 
-### P3：T=2..4 register sharing
+### P3：T=2..4 register sharing — 待做（prefill TPS）
 - decode 权重一次 → T 个累加器
 
-### P4：Split-K auto
+### P4：Split-K auto — 待做（小 M 大 N 场景）
 - blocks < sm//2 时启用
+
+### P5：experts（cold.bin）RHT — 待做
+- trellis 格式 expert 需在运行时解码路径中应用相同的 RHT 烘焙语义；
+  nvfp4 expert 无旋转。当前 forward 的 expert 路径待确认后接入。
+
