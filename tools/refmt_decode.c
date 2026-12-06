@@ -144,12 +144,14 @@ typedef struct {
     const unsigned char *data;
     size_t bytes;
     int is_u32;
+    char dtype[8]; // "F16"/"F32"/"U8"/"U32"/"I8" from the header JSON
 } st_tensor_t;
 
 static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
     out->data = nullptr;
     out->bytes = 0;
     out->is_u32 = 0;
+    out->dtype[0] = 0;
     if (f->bytes < 8) {
         return 0;
     }
@@ -174,6 +176,19 @@ static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
             p = b;
         } else {
             return 0;
+        }
+    }
+    // capture the dtype (limits the scan to this entry's header object)
+    {
+        const char *dt = strstr(p, "\"dtype\":\"");
+        if (dt != nullptr && dt < p + 400) {
+            dt += 9;
+            size_t di = 0;
+            while (dt[di] && dt[di] != '"' && di < sizeof(out->dtype) - 1u) {
+                out->dtype[di] = dt[di];
+                di++;
+            }
+            out->dtype[di] = 0;
         }
     }
     const char *doff = strstr(p, "\"data_offsets\"");
@@ -201,6 +216,85 @@ static int st_tensor2(const st_file_t *f, const char *name, st_tensor_t *out) {
     while (dt > p && *dt != '{') dt--;
     out->is_u32 = strstr(dt, "\"U32\"") != nullptr && strstr(dt, "\"U32\"") < doff;
     return 1;
+}
+
+// F16 -> F32 conversion for one tensor payload (F32 passes through).
+static float *tensor_to_f32(const st_tensor_t *t, uint32_t count) {
+    float *out = (float *)malloc((size_t)count * 4u);
+    if (out == nullptr) return nullptr;
+    if (t->dtype[0] == '\0' || strcmp(t->dtype, "F32") == 0) {
+        if (t->bytes < (size_t)count * 4u) { free(out); return nullptr; }
+        memcpy(out, t->data, (size_t)count * 4u);
+        return out;
+    }
+    if (strcmp(t->dtype, "F16") == 0) {
+        if (t->bytes < (size_t)count * 2u) { free(out); return nullptr; }
+        for (uint32_t i = 0; i < count; i++) {
+            const uint16_t h = *(const uint16_t *)(t->data + (size_t)i * 2u);
+            const uint32_t sgn = (uint32_t)(h & 0x8000u) << 16;
+            const uint32_t ex = (h >> 10) & 0x1Fu;
+            const uint32_t mant = h & 0x3FFu;
+            const uint32_t bits =
+                (ex == 0) ? sgn : (sgn | ((ex + 112u) << 23) | (mant << 13));
+            memcpy(&out[i], &bits, 4);
+        }
+        return out;
+    }
+    free(out);
+    return nullptr;
+}
+
+// ---- global trellis LUTs (luts.safetensors) ------------------------------------
+// Trellis formats share ONE global LUT file (F16): ht2 [512,4], ht3 [1024,2],
+// rtr2/rtr3/rtr4 [4096]. Layer files carry per-tensor "_levels" only for lm*.
+typedef struct {
+    float *ht2;  // [512*4]
+    float *ht3;  // [1024*2]
+    float *rtr2; // [4096]
+    float *rtr3; // [4096]
+    float *rtr4; // [4096]
+    int tried;
+} lut_set_t;
+static lut_set_t g_luts;
+
+static void load_global_luts(const char *any_st_path) {
+    if (g_luts.tried) return;
+    g_luts.tried = 1;
+    // derive the repo dir from the layer/head path (strip last component)
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", any_st_path);
+    char *slash = strrchr(dir, '/');
+    if (slash != nullptr) *slash = 0;
+    else snprintf(dir, sizeof(dir), ".");
+    char path[600];
+    snprintf(path, sizeof(path), "%s/luts.safetensors", dir);
+    FILE *fp = fopen(path, "rb");
+    if (fp == nullptr) {
+        fprintf(stderr, "refmt: WARNING no luts.safetensors at %s\n", path);
+        return;
+    }
+    fclose(fp);
+    st_file_t f;
+    st_load(&f, path);
+    st_tensor_t t;
+    if (st_tensor2(&f, "ht2", &t)) g_luts.ht2 = tensor_to_f32(&t, 512u * 4u);
+    if (st_tensor2(&f, "ht3", &t)) g_luts.ht3 = tensor_to_f32(&t, 1024u * 2u);
+    if (st_tensor2(&f, "rtr2", &t)) g_luts.rtr2 = tensor_to_f32(&t, 4096u);
+    if (st_tensor2(&f, "rtr3", &t)) g_luts.rtr3 = tensor_to_f32(&t, 4096u);
+    if (st_tensor2(&f, "rtr4", &t)) g_luts.rtr4 = tensor_to_f32(&t, 4096u);
+    free(f.base);
+}
+
+// LUT lookup by format name (ht1/rtr1 reuse the k+1 tables' geometry).
+static const float *lut_for_fmt(const char *fmt) {
+    if (strcmp(fmt, "ht2") == 0) return g_luts.ht2;
+    if (strcmp(fmt, "ht3") == 0) return g_luts.ht3;
+    if (strcmp(fmt, "rtr2") == 0) return g_luts.rtr2;
+    if (strcmp(fmt, "rtr3") == 0) return g_luts.rtr3;
+    if (strcmp(fmt, "rtr4") == 0) return g_luts.rtr4;
+    if (strcmp(fmt, "ht1") == 0) return g_luts.ht2;
+    if (strcmp(fmt, "rtr1") == 0) return g_luts.rtr2;
+    return nullptr;
 }
 
 // ---------- decoders -----------------------------------------------------------
@@ -781,6 +875,7 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
         if (tc.bytes != expect) {
             continue;
         }
+        const int is_trellis = (L->fmt[0] == 'r' || L->fmt[0] == 'h');
         const int have_levels = st_tensor2(&st, lv_name, &lv);
         char sin_name[256], sout_name[256];
         snprintf(sin_name, sizeof(sin_name), "%s_signs_in", L->tensor);
@@ -788,19 +883,38 @@ int refmt_decode_layer(const char *st_path, const char *meta_path,
         st_tensor_t sin, sout;
         const int have_sin = st_tensor2(&st, sin_name, &sin);
         const int have_sout = st_tensor2(&st, sout_name, &sout);
-        const float *lvp = have_levels ? (const float *)lv.data : nullptr;
+        load_global_luts(st_path);
         float *W = xmalloc((size_t)L->m * L->n * 4);
+        // official scales are F16 — convert once (F32 passes through)
+        float *sc_f32 = tensor_to_f32(&sc, L->m);
+        if (sc_f32 == nullptr) {
+            fprintf(stderr, "refmt: %s: scales dtype '%s' unsupported\n",
+                    L->name, sc.dtype);
+            free(W);
+            continue;
+        }
         // decode pure Q (no signs — signs belong to the rotation, apply_rht)
-        if (L->fmt[0] == 'r' || L->fmt[0] == 'h') {
+        if (is_trellis) {
+            const float *lut = lut_for_fmt(L->fmt);
+            if (lut == nullptr) {
+                fprintf(stderr, "refmt: %s: no global LUT for fmt %s\n",
+                        L->name, L->fmt);
+                free(W);
+                free(sc_f32);
+                continue;
+            }
             uint32_t g = L->g > 0 ? L->g : 1u;
             uint32_t K = L->K > 0 ? L->K : 4096u;
             uint32_t hash_mult = (L->fmt[0] == 'h') ? 0x9E3779B1u : 0u;
-            decode_trellis(tc.data, lvp, (const float *)sc.data,
+            decode_trellis(tc.data, lut, sc_f32,
                            L->m, L->n, kb, g, K, hash_mult, W);
         } else {
-            decode_lm_fmt(tc.data, lvp, (const float *)sc.data,
+            float *lv_f32 = have_levels ? tensor_to_f32(&lv, 1u << kb) : nullptr;
+            decode_lm_fmt(tc.data, lv_f32, sc_f32,
                           L->m, L->n, (uint32_t)kb, W);
+            free(lv_f32);
         }
+        free(sc_f32);
         // apply RHT: W_eff = R_out^T @ Q @ R_in (official effective_weight)
         // signs_in is F16 in the safetensors; convert to fp32 for apply_rht
         float *si_fp32 = nullptr, *so_fp32 = nullptr;
@@ -1023,25 +1137,45 @@ int refmt_head_decode(const char *st_path, const char *meta_path,
         snprintf(signs_name, sizeof(signs_name), "b%u_signs_in", i);
         snprintf(lv_name, sizeof(lv_name), "b%u_levels", i);
         st_tensor_t tc, sc, lv, sin;
-        if (!st_tensor2(&st, codes_name, &tc) || !st_tensor2(&st, scales_name, &sc) ||
-            !st_tensor2(&st, lv_name, &lv)) {
-            fprintf(stderr, "refmt: head level %u missing tensors\\n", i);
+        if (!st_tensor2(&st, codes_name, &tc) || !st_tensor2(&st, scales_name, &sc)) {
+            fprintf(stderr, "refmt: head level %u missing tensors\n", i);
             continue;
         }
+        // levels exist only for lm blocks (b0..b4); trellis blocks (b5..b7)
+        // index the global LUT by k instead
+        const int have_levels = st_tensor2(&st, lv_name, &lv);
         const int have_sin = st_tensor2(&st, signs_name, &sin);
         const uint32_t rows = levels[i].rows;
         const uint32_t k = levels[i].k;
         const int is_u32 = (tc.is_u32 != 0);
         float *W = xmalloc((size_t)rows * HIDDEN * 4u);
+        load_global_luts(st_path);
+        float *sc_f32 = tensor_to_f32(&sc, rows);
+        if (sc_f32 == nullptr) {
+            fprintf(stderr, "refmt: head level %u: scales dtype '%s' unsupported\n",
+                    i, sc.dtype);
+            free(W);
+            continue;
+        }
         // decode pure Q (signs live in the rotation, not the codes)
         if (is_u32) {
-            // trellis format (rtr/ht): no hash for head levels
-            decode_trellis(tc.data, (const float *)lv.data, (const float *)sc.data,
-                           rows, HIDDEN, k, 1, 4096, 0, W);
+            // trellis block: rtr4/rtr3/rtr2 by k, LUT from luts.safetensors
+            const float *lut = (k == 4u) ? g_luts.rtr4
+                             : (k == 3u) ? g_luts.rtr3
+                             : (k == 2u) ? g_luts.rtr2 : nullptr;
+            if (lut == nullptr) {
+                fprintf(stderr, "refmt: head level %u: no global LUT for k=%u\n", i, k);
+                free(W);
+                free(sc_f32);
+                continue;
+            }
+            decode_trellis(tc.data, lut, sc_f32, rows, HIDDEN, k, 1u, 4096u, 0u, W);
         } else {
-            decode_lm_fmt(tc.data, (const float *)lv.data, (const float *)sc.data,
-                          rows, HIDDEN, k, W);
+            float *lv_f32 = have_levels ? tensor_to_f32(&lv, 1u << k) : nullptr;
+            decode_lm_fmt(tc.data, lv_f32, sc_f32, rows, HIDDEN, k, W);
+            free(lv_f32);
         }
+        free(sc_f32);
         // bake the input-side RHT: W_eff = Q @ H_n diag(signs_in) / sqrt(n)
         // (the head has no output rotation; signs_in is F16 [HIDDEN])
         if (have_sin && sin.data != nullptr) {
