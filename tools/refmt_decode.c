@@ -861,16 +861,6 @@ int main(int argc, char **argv) {
             die("no layer_XX_packed.safetensors found");
         }
 
-        // Output split.json: touka's loader reads {format_version, files[]}.
-        char split_path[512];
-        snprintf(split_path, sizeof(split_path), "%s/split.json", outdir);
-        FILE *sj = fopen(split_path, "wb");
-        if (sj == nullptr) {
-            die("cannot write split.json");
-        }
-        fprintf(sj, "{\n  \"format_version\": 1,\n  \"files\": [\n");
-        int first_file = 1;
-
         uint32_t total_linears = 0;
         for (uint32_t layer = 0; layer < n_layers; layer++) {
             char st_path[512], meta_path[512];
@@ -918,15 +908,9 @@ int main(int argc, char **argv) {
             if (stat(out_st, &st) != 0) {
                 die("stat output failed");
             }
-            if (!first_file) fprintf(sj, ",\n");
-            first_file = 0;
-            fprintf(sj,
-                    "    { \"path\": \"layer_%02u.safetensors\", \"bytes\": %lld, \"sha256\": \"%s\" }",
-                    layer, (long long)st.st_size, hex);
+            (void)st.st_size;
             (void)manifest_line;
         }
-        fprintf(sj, "\n  ]\n}\n");
-        fclose(sj);
 
         // Copy the global metadata files the loader/pager will need later.
         // ---- lm_head: head_packed.safetensors has b0..b7分级码本 ----
@@ -1008,6 +992,100 @@ int main(int argc, char **argv) {
             }
             (void)exp_dst;
         }
+
+        // ---- split.json: written LAST so it includes every file ----
+        char split_path[512];
+        snprintf(split_path, sizeof(split_path), "%s/split.json", outdir);
+        FILE *sj = fopen(split_path, "wb");
+        if (sj == nullptr) {
+            die("cannot write split.json");
+        }
+        fprintf(sj, "{\n  \"format_version\": 1,\n  \"files\": [\n");
+        int first_file = 1;
+        // layer files
+        for (uint32_t layer = 0; layer < n_layers; layer++) {
+            char out_st[512];
+            snprintf(out_st, sizeof(out_st), "%s/layer_%02u.safetensors", outdir, layer);
+            struct stat st;
+            if (stat(out_st, &st) != 0) continue;
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -d' ' -f1", out_st);
+            FILE *pp = popen(cmd, "r");
+            char hex[65] = "";
+            if (pp != nullptr) {
+                if (fgets(hex, sizeof(hex), pp) == nullptr) hex[0] = 0;
+                pclose(pp);
+            }
+            const size_t flen = strlen(hex);
+            if (flen > 0 && hex[flen - 1] == '\n') hex[flen - 1] = 0;
+            if (!first_file) fprintf(sj, ",\n");
+            first_file = 0;
+            fprintf(sj,
+                    "    { \"path\": \"layer_%02u.safetensors\", \"bytes\": %lld, \"sha256\": \"%s\" }",
+                    layer, (long long)st.st_size, hex);
+        }
+        // lm_head
+        char lm_path[512];
+        snprintf(lm_path, sizeof(lm_path), "%s/lm_head.safetensors", outdir);
+        struct stat lmst;
+        if (stat(lm_path, &lmst) == 0) {
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -d' ' -f1", lm_path);
+            FILE *pp = popen(cmd, "r");
+            char hex[65] = "";
+            if (pp != nullptr) {
+                if (fgets(hex, sizeof(hex), pp) == nullptr) hex[0] = 0;
+                pclose(pp);
+            }
+            const size_t flen = strlen(hex);
+            if (flen > 0 && hex[flen - 1] == '\n') hex[flen - 1] = 0;
+            if (!first_file) fprintf(sj, ",\n");
+            first_file = 0;
+            fprintf(sj,
+                    "    { \"path\": \"lm_head.safetensors\", \"bytes\": %lld, \"sha256\": \"%s\" }",
+                    (long long)lmst.st_size, hex);
+        }
+        // aux files
+        const char *aux2[] = {"luts.safetensors", "routers_effort0.safetensors",
+                             "embed_int8.bin", "head_packed.safetensors",
+                             "l18_memory_ram.safetensors", "l18_memory_flash.bin",
+                             "tokenizer.json", "tokenizer_config.json", nullptr};
+        for (int i = 0; aux2[i] != nullptr; i++) {
+            char aux_p[512];
+            snprintf(aux_p, sizeof(aux_p), "%s/%s", outdir, aux2[i]);
+            struct stat ast;
+            if (stat(aux_p, &ast) != 0) continue;
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -d' ' -f1", aux_p);
+            FILE *pp = popen(cmd, "r");
+            char hex[65] = "";
+            if (pp != nullptr) {
+                if (fgets(hex, sizeof(hex), pp) == nullptr) hex[0] = 0;
+                pclose(pp);
+            }
+            const size_t flen = strlen(hex);
+            if (flen > 0 && hex[flen - 1] == '\n') hex[flen - 1] = 0;
+            if (!first_file) fprintf(sj, ",\n");
+            first_file = 0;
+            fprintf(sj,
+                    "    { \"path\": \"%s\", \"bytes\": %lld, \"sha256\": \"%s\" }",
+                    aux2[i], (long long)ast.st_size, hex);
+        }
+        // cold.bin + experts_source.json (raw copies, not sha256'd)
+        const char *aux3[] = {"cold.bin", "experts_source.json", nullptr};
+        for (int i = 0; aux3[i] != nullptr; i++) {
+            char aux_p[512];
+            snprintf(aux_p, sizeof(aux_p), "%s/%s", outdir, aux3[i]);
+            struct stat ast;
+            if (stat(aux_p, &ast) != 0) continue;
+            if (!first_file) fprintf(sj, ",\n");
+            first_file = 0;
+            fprintf(sj, "    { \"path\": \"%s\", \"bytes\": %lld }",
+                    aux3[i], (long long)ast.st_size);
+        }
+        fprintf(sj, "\n  ]\n}\n");
+        fclose(sj);
+        fprintf(stderr, "refmt: split.json written (%s)\\n", split_path);
 
         // Copy auxiliary files EXCEPT split.json/manifest.json: the converter        // Copy auxiliary files EXCEPT split.json/manifest.json: the converter
         // writes its own split.json, and copying the official one over it would
