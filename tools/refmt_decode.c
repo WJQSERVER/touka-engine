@@ -1281,7 +1281,13 @@ static void *convert_layers_worker(void *arg) {
         extern int refmt_decode_layer(const char *st_path, const char *meta_path,
                                       const char *out_safetensors,
                                       const char *out_manifest_line);
+        struct timespec tl0, tl1;
+        clock_gettime(CLOCK_MONOTONIC, &tl0);
         const int n = refmt_decode_layer(st_path, meta_path, out_st, manifest_line);
+        clock_gettime(CLOCK_MONOTONIC, &tl1);
+        const double ms =
+            (tl1.tv_sec - tl0.tv_sec) * 1e3 + (tl1.tv_nsec - tl0.tv_nsec) / 1e6;
+        fprintf(stderr, "refmt: layer %02u done in %.1f ms\n", layer, ms);
         if (n < 0) {
             j->failed = 1;
             return nullptr;
