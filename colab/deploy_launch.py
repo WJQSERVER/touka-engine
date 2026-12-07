@@ -42,12 +42,19 @@ cd /content/touka-engine
   echo "=== phase 3: weights $(date +%H:%M) ==="
   mkdir -p repo
   BASE=https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB/resolve/main
+  # HF throttles/drops long download bursts: retry + resume (-C -), and
+  # verify each file landed non-trivially before moving on
   for f in manifest.json split.json luts.safetensors routers_effort0.safetensors embed_int8.bin head_packed.safetensors head_meta.json l18_memory_ram.safetensors l18_memory_flash.bin tokenizer.json tokenizer_config.json; do
-    curl -L $BASE/$f -o repo/$f
+    curl -sS -L --retry 8 --retry-delay 5 -C - $BASE/$f -o repo/$f
   done
   for i in $(seq -w 0 23); do
-    curl -L $BASE/layer_${i}_meta.json -o repo/layer_${i}_meta.json
-    curl -L $BASE/layer_${i}_packed.safetensors -o repo/layer_${i}_packed.safetensors
+    for f in layer_${i}_meta.json layer_${i}_packed.safetensors; do
+      for try in 1 2 3 4; do
+        curl -sS -L --retry 8 --retry-delay 5 -C - $BASE/$f -o repo/$f && \
+          [ $(stat -c%s repo/$f) -gt 500 ] && break
+        sleep 10
+      done
+    done
   done
   echo "=== phase 4: convert $(date +%H:%M) ==="
   build/touka_refmt_decode convert repo converted
