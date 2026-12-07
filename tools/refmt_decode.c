@@ -1467,6 +1467,20 @@ static uint32_t convert_experts_layer(const char *repo, const char *outdir,
     const uint32_t n_exp = split_layer_experts(split_text, layer, ents, 128u);
     if (n_exp == 0) return 0;
 
+    struct stat ex_st;
+    if (stat(out_path, &ex_st) == 0 && ex_st.st_size > 0) {
+        // resume: payload file exists — the ids are pure split.json derivations
+        // (kept order), so the manifest entry can be rebuilt without decoding
+        uint32_t nk = 0;
+        unsigned long bytes = (unsigned long)ex_st.st_size;
+        for (uint32_t e = 0; e < n_exp && nk < ids_cap; e++) {
+            if (ents[e].kept) ids_out[nk++] = e;
+        }
+        fprintf(stderr, "refmt: layer %02u experts exist, skipping (resume, %u kept)\n",
+                layer, nk);
+        *bytes_out = bytes;
+        return nk;
+    }
     st_file_t st;
     st_load(&st, st_path);
     load_global_luts(st_path);
@@ -1606,6 +1620,31 @@ static void *convert_layers_worker(void *arg) {
             return nullptr;
         }
         j->linears += (uint32_t)n;
+    }
+    return nullptr;
+}
+
+// ---- parallel kept-expert conversion job ---------------------------------------
+#define EXP_LAYERS 24u
+typedef struct {
+    const char *repo;
+    const char *outdir;
+    const char *split;
+    uint32_t n_layers;
+    uint32_t phase; // handles layers phase, phase+2, ...
+    uint32_t ids[EXP_LAYERS][128];
+    uint32_t nk[EXP_LAYERS];
+    unsigned long bytes[EXP_LAYERS];
+} exp_job_t;
+
+static void *convert_experts_worker(void *arg) {
+    exp_job_t *j = (exp_job_t *)arg;
+    for (uint32_t layer = j->phase; layer < j->n_layers && layer < EXP_LAYERS;
+         layer += 2u) {
+        unsigned long b = 0;
+        j->nk[layer] = convert_experts_layer(j->repo, j->outdir, j->split, layer,
+                                             j->ids[layer], 128u, &b);
+        j->bytes[layer] = b;
     }
     return nullptr;
 }
@@ -2031,22 +2070,33 @@ int main(int argc, char **argv) {
                 fprintf(mj, "{\n  \"payload_bytes\": %zu,\n  \"layers\": [\n",
                         (size_t)(2u * EXPERT_I * EXPERT_H + (size_t)EXPERT_H * EXPERT_I +
                                  (size_t)(2u * EXPERT_I + EXPERT_H) * 4u + 64u));
+                // two workers (even/odd layers) — the decode+bake is the
+                // dominant cost (1059 experts x ~1.5 s on a 2-vCPU VM)
+                exp_job_t ejobs[2] = {
+                    {repo, outdir, split_text, n_layers, 0u, {{0}}, {0}, {0}},
+                    {repo, outdir, split_text, n_layers, 1u, {{0}}, {0}, {0}},
+                };
+                pthread_t eth[2];
+                if (pthread_create(&eth[0], nullptr, convert_experts_worker, &ejobs[0]) != 0 ||
+                    pthread_create(&eth[1], nullptr, convert_experts_worker, &ejobs[1]) != 0) {
+                    die("experts pthread_create failed");
+                }
+                pthread_join(eth[0], nullptr);
+                pthread_join(eth[1], nullptr);
                 int first_l = 1;
                 for (uint32_t layer = 0; layer < n_layers; layer++) {
-                    uint32_t ids[128];
-                    unsigned long bytes = 0;
-                    const uint32_t nk = convert_experts_layer(repo, outdir, split_text,
-                                                              layer, ids, 128u, &bytes);
+                    const uint32_t ph = layer % 2u;
+                    const uint32_t nk = ejobs[ph].nk[layer];
                     if (nk == 0) continue;
                     if (!first_l) fprintf(mj, ",\n");
                     first_l = 0;
                     fprintf(mj, "    {\"layer\": %u, \"expert_ids\": [", layer);
                     for (uint32_t x = 0; x < nk; x++) {
-                        fprintf(mj, "%s%u", x ? ", " : "", ids[x]);
+                        fprintf(mj, "%s%u", x ? ", " : "", ejobs[ph].ids[layer][x]);
                     }
                     fprintf(mj, "]}");
                     fprintf(stderr, "refmt: layer %02u experts: %u payloads (%lu MiB)\n",
-                            layer, nk, bytes >> 20);
+                            layer, nk, ejobs[ph].bytes[layer] >> 20);
                 }
                 fprintf(mj, "\n  ]\n}\n");
                 fclose(mj);
