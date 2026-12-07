@@ -41,3 +41,22 @@ lm_head packed int8（461 MB，首次真实加载）→ 输出。
 - `pkill -f` 会匹配自身 shell 命令行（两次踩坑）——用 `[s]erve` 类正则规避
 - convert 必须保持 <10 分钟（续传 + 并行 + 矢量化已达成 ~4 分钟）
 - T4 池开窗不可预测（12h 内 36 次失败后连续 2 次成功）；自动化重试有效
+
+## 2026-12-08：P5a 完成实现 + 部署受阻于 HF 限速
+
+### 已落地（dc597e9..4cb8144）
+- **重大发现**：`moe_ptrs` 从未填充——**此前所有部署的 MoE 分支被静默跳过**
+  （42.6 tok/s 是无专家状态）
+- P5a 管线：converter 解码 kept 专家（ht2/ht3/rtr4，nvfp4 93/1059 延后 P5b），
+  输入侧 RHT 烘焙（gate=行 0..1151 / up=1152..2303，官方 chunk(2)），写
+  `experts_layer_XX.bin` payload（64B 头 + gate/up/down int8 + scales）
+- runtime：`moe_bufs[128]` 真实 buf 句柄（替换不健全的 float* 别名强转），
+  forward_init 武装全部转换层；cold/未转换 id 共享零 payload（零贡献）
+- VRAM：1059 kept × 7.98 MB = 8.45 GB + 既有 2.5 GB ≈ 11.3 GB < 16 GB ✓
+- experts 转换并行化（2 workers，~26→13 min）+ resume（ids 纯 split.json 派生）
+
+### 部署受阻
+16:08 会话：build ✓ → 权重下载遭 HF 深度限速（13 层 0 字节、共享文件截断、
+HTTP/2 err 92 循环、0 MB/s）。curl 加固（--retry 8 -C - + 大小校验）已推送；
+rescue 断点续传未能抗住限速。**会话已释放**（卫生规则），自动化每 20 分钟
+重试，下次窗口自动完成部署 + P5a 验证。
