@@ -385,7 +385,8 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
                     }
                     // locate this layer's object in the manifest
                     char needle[32];
-                    snprintf(needle, sizeof(needle), "\"layer\": %u", layer);
+                    // trailing comma disambiguates "layer": 1 from "layer": 12
+                    snprintf(needle, sizeof(needle), "\"layer\": %u,", layer);
                     const char *lobj = strstr(mtxt, needle);
                     if (lobj == nullptr) {
                         TOUKA_LOGW("forward: layer %u not in experts manifest", layer);
