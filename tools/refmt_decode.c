@@ -499,18 +499,35 @@ static void kron_left(const float *W, uint32_t ar, uint32_t br, uint32_t n,
             }
         }
     }
-    // T[(i·br+t)][c] = Σ_i2 A[i2][i] · v[i2][t][c]
+    // T[(i·br+t)][c] = Σ_i2 A[i2][i] · v[(i2·br+t)][c]
+    // The natural i-outer order steps A by `ar` — a 4 MB column walk when
+    // ar=1024 (pure power-of-two sizes), 120 s per matrix on the Colab Xeon.
+    // Build A^T once (O(ar²), cheap) so the hot loop reads A rows contiguously;
+    // v rows are contiguous per (i2,t) and the inner c loop vectorizes.
+    float *AT = (float *)malloc((size_t)ar * ar * sizeof(float));
+    if (AT == nullptr) return;
     for (uint32_t i = 0; i < ar; i++) {
+        for (uint32_t i2 = 0; i2 < ar; i2++) {
+            AT[(size_t)i * ar + i2] = A[(size_t)i2 * ar + i];
+        }
+    }
+    // t2 may alias the input W (apply_rht passes t1) — zero it only now,
+    // after the v phase has finished reading W.
+    memset(t2, 0, (size_t)m * n * sizeof(float));
+    for (uint32_t i = 0; i < ar; i++) {
+        const float *ATrow = AT + (size_t)i * ar;
         for (uint32_t t = 0; t < br; t++) {
-            for (uint32_t c = 0; c < n; c++) {
-                float acc = 0.0f;
-                for (uint32_t i2 = 0; i2 < ar; i2++) {
-                    acc += A[(size_t)i2 * ar + i] * v[((size_t)i2 * br + t) * n + c];
+            float *t2row = t2 + (size_t)(i * br + t) * n;
+            for (uint32_t i2 = 0; i2 < ar; i2++) {
+                const float a = ATrow[i2];
+                const float *vrow = v + (size_t)(i2 * br + t) * n;
+                for (uint32_t c = 0; c < n; c++) {
+                    t2row[c] += a * vrow[c];
                 }
-                t2[((size_t)i * br + t) * n + c] = acc;
             }
         }
     }
+    free(AT);
     memcpy(T, t2, (size_t)m * n * sizeof(float));
 }
 
