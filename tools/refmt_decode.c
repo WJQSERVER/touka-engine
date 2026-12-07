@@ -21,6 +21,8 @@
 //   touka-refmt decode <packed.safetensors> <meta.json> [--i8 <out.bin>]
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
+#include <time.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -437,44 +439,41 @@ static void kron_right(const float *W, uint32_t m, uint32_t ar, uint32_t br,
                        float *y2) {
     const uint32_t n = ar * br;
     // y1[(r·ar+i)][j] = Σ_c W[r][i·br+c] · B[c][j]
-    // B entries are exactly ±1 (Hadamard): use add/sub — same result, no mul
+    // c OUTER / j inner: the inner loop streams B rows contiguously and
+    // auto-vectorizes (the j-outer order stepped B by br — worst case).
     for (uint32_t r = 0; r < m; r++) {
         for (uint32_t i = 0; i < ar; i++) {
-            const float *wrow = W + (size_t)r * n + (size_t)i * br;
             float *y1row = y1 + ((size_t)r * ar + i) * br;
-            for (uint32_t j = 0; j < br; j++) {
-                float acc = 0.0f;
-                for (uint32_t c = 0; c < br; c++) {
-                    const float b = B[(size_t)c * br + j];
-                    acc += (b > 0.0f) ? wrow[c] : -wrow[c];
+            const float *wrow = W + (size_t)r * n + (size_t)i * br;
+            for (uint32_t j = 0; j < br; j++) y1row[j] = 0.0f;
+            for (uint32_t c = 0; c < br; c++) {
+                const float w = wrow[c];
+                const float *Brow = B + (size_t)c * br;
+                for (uint32_t j = 0; j < br; j++) {
+                    y1row[j] += w * Brow[j];
                 }
-                y1row[j] = acc;
             }
         }
     }
-    // y2[(r·br+j)][i] = y1[(r·ar+i)][j]
+    // T[r][i·br+j] = Σ_k A[i][k] · y1[(r·ar+k)][j] — fused with the y2
+    // permutation (the standalone transpose wrote 4 B elements across 128 B
+    // cache lines and dominated the runtime). T is zeroed, then each y1 row
+    // (contiguous, vectorizable) is scaled by A[i][k] and accumulated.
     for (uint32_t r = 0; r < m; r++) {
-        for (uint32_t i = 0; i < ar; i++) {
-            const float *src = y1 + ((size_t)r * ar + i) * br;
-            for (uint32_t j = 0; j < br; j++) {
-                y2[((size_t)r * br + j) * ar + i] = src[j];
-            }
-        }
-    }
-    // T[r][i·br+j] = Σ_k y2[(r·br+j)][k] · A[i][k]
-    for (uint32_t r = 0; r < m; r++) {
-        for (uint32_t i = 0; i < ar; i++) {
-            for (uint32_t j = 0; j < br; j++) {
-                const float *y2row = y2 + ((size_t)r * br + j) * ar;
-                const float *arow = A + (size_t)i * ar;
-                float acc = 0.0f;
-                for (uint32_t k = 0; k < ar; k++) {
-                    acc += (arow[k] > 0.0f) ? y2row[k] : -y2row[k];
+        float *Trow = T + (size_t)r * n;
+        for (uint32_t x = 0; x < n; x++) Trow[x] = 0.0f;
+        for (uint32_t k = 0; k < ar; k++) {
+            const float *y1row = y1 + ((size_t)r * ar + k) * br;
+            for (uint32_t i = 0; i < ar; i++) {
+                const float a = A[(size_t)i * ar + k];
+                float *Tblk = Trow + (size_t)i * br;
+                for (uint32_t j = 0; j < br; j++) {
+                    Tblk[j] += a * y1row[j];
                 }
-                T[(size_t)r * n + (size_t)i * br + j] = acc;
             }
         }
     }
+    (void)y2;
 }
 
 // T = (A ⊗ B)^T @ W; W: (ar·br) × n row-major. Scratch v (m·n), t2 (m·n).
@@ -483,16 +482,20 @@ static void kron_left(const float *W, uint32_t ar, uint32_t br, uint32_t n,
                       float *t2) {
     const uint32_t m = ar * br;
     // v[i2][t][c] = Σ_t' W[i2·br+t'][c] · B[t'][t]   (B^T @ W_block(i2))
+    // t2 OUTER / t inner: the inner loop streams B rows contiguously and
+    // auto-vectorizes (the t-outer order stepped B by br — worst case).
+    // v is uninitialized scratch — zero it first (+= across t2).
+    memset(v, 0, (size_t)m * n * sizeof(float));
     for (uint32_t i2 = 0; i2 < ar; i2++) {
-        for (uint32_t t = 0; t < br; t++) {
-            for (uint32_t c = 0; c < n; c++) {
-                float acc = 0.0f;
-                for (uint32_t t2 = 0; t2 < br; t2++) {
-                    const float w = W[((size_t)i2 * br + t2) * n + c];
-                    const float b = B[(size_t)t2 * br + t];
-                    acc += (b > 0.0f) ? w : -w;
+        for (uint32_t t2 = 0; t2 < br; t2++) {
+            const float *wrow = W + (size_t)(i2 * br + t2) * n;
+            const float *Brow = B + (size_t)t2 * br;
+            for (uint32_t t = 0; t < br; t++) {
+                const float bt = Brow[t];
+                float *vrow = v + (size_t)(i2 * br + t) * n;
+                for (uint32_t c = 0; c < n; c++) {
+                    vrow[c] += wrow[c] * bt;
                 }
-                v[((size_t)i2 * br + t) * n + c] = acc;
             }
         }
     }
@@ -502,9 +505,7 @@ static void kron_left(const float *W, uint32_t ar, uint32_t br, uint32_t n,
             for (uint32_t c = 0; c < n; c++) {
                 float acc = 0.0f;
                 for (uint32_t i2 = 0; i2 < ar; i2++) {
-                    const float a = A[(size_t)i2 * ar + i];
-                    const float x = v[((size_t)i2 * br + t) * n + c];
-                    acc += (a > 0.0f) ? x : -x;
+                    acc += A[(size_t)i2 * ar + i] * v[((size_t)i2 * br + t) * n + c];
                 }
                 t2[((size_t)i * br + t) * n + c] = acc;
             }
@@ -1243,6 +1244,53 @@ int refmt_head_decode(const char *st_path, const char *meta_path,
     return (int)nlevels;
 }
 
+// ---- parallel layer conversion (convert branch) --------------------------------
+typedef struct {
+    const char *repo;
+    const char *outdir;
+    uint32_t n_layers;
+    uint32_t phase; // worker w handles layers w, w+2, ...
+    uint32_t linears;
+    int failed;
+} conv_job_t;
+
+static void *convert_layers_worker(void *arg) {
+    conv_job_t *j = (conv_job_t *)arg;
+    for (uint32_t layer = j->phase; layer < j->n_layers; layer += 2u) {
+        char st_path[512], meta_path[512];
+        snprintf(st_path, sizeof(st_path), "%s/layer_%02u_packed.safetensors",
+                 j->repo, layer);
+        snprintf(meta_path, sizeof(meta_path), "%s/layer_%02u_meta.json",
+                 j->repo, layer);
+        FILE *probe = fopen(meta_path, "rb");
+        if (probe == nullptr) {
+            continue; // some layers may be missing (official set is 24)
+        }
+        fclose(probe);
+        char out_st[512];
+        snprintf(out_st, sizeof(out_st), "%s/layer_%02u.safetensors",
+                 j->outdir, layer);
+        struct stat ex_st;
+        if (stat(out_st, &ex_st) == 0 && ex_st.st_size > 0) {
+            fprintf(stderr, "refmt: layer %02u output exists, skipping (resume)\n",
+                    layer);
+            continue;
+        }
+        char manifest_line[8192];
+        manifest_line[0] = 0;
+        extern int refmt_decode_layer(const char *st_path, const char *meta_path,
+                                      const char *out_safetensors,
+                                      const char *out_manifest_line);
+        const int n = refmt_decode_layer(st_path, meta_path, out_st, manifest_line);
+        if (n < 0) {
+            j->failed = 1;
+            return nullptr;
+        }
+        j->linears += (uint32_t)n;
+    }
+    return nullptr;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -1250,6 +1298,26 @@ int main(int argc, char **argv) {
                 "       %s decode <packed.safetensors> <meta.json> [--i8 <out.bin>]\n",
                 argv[0], argv[0]);
         return 2;
+    }
+
+    if (strcmp(argv[1], "benchkron") == 0) {
+        // Time one apply_rht on a 2304x2304 matrix (the per-linear bake cost).
+        const uint32_t n = 2304u;
+        float *W = (float *)malloc((size_t)n * n * 4u);
+        float *si = (float *)malloc((size_t)n * 4u);
+        for (uint32_t x = 0; x < n * n; x++) {
+            W[x] = (float)((x * 2654435761u) % 2000u) / 1000.0f - 1.0f;
+        }
+        for (uint32_t j = 0; j < n; j++) si[j] = ((j % 3u) == 0u) ? -1.0f : 1.0f;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        apply_rht(W, n, n, si, nullptr);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+        printf("apply_rht 2304x2304 (input side): %.1f ms\n", ms);
+        free(W);
+        free(si);
+        return 0;
     }
 
     if (strcmp(argv[1], "selftest") == 0) {
@@ -1556,59 +1624,30 @@ int main(int argc, char **argv) {
         }
 
         uint32_t total_linears = 0;
-        for (uint32_t layer = 0; layer < n_layers; layer++) {
-            char st_path[512], meta_path[512];
-            snprintf(st_path, sizeof(st_path), "%s/layer_%02u_packed.safetensors", repo, layer);
-            snprintf(meta_path, sizeof(meta_path), "%s/layer_%02u_meta.json", repo, layer);
-            FILE *probe = fopen(meta_path, "rb");
-            if (probe == nullptr) {
-                continue; // some layers may be missing (official set is 24)
+        {
+            // Parallel layer conversion: 2 workers split even/odd layers
+            // (Colab VMs expose 2 vCPUs). The global trellis LUT set is
+            // pre-warmed single-threaded so workers only read it.
+            char first_layer[512];
+            snprintf(first_layer, sizeof(first_layer),
+                     "%s/layer_00_packed.safetensors", repo);
+            load_global_luts(first_layer);
+
+            conv_job_t jobs[2] = {
+                {repo, outdir, n_layers, 0u, 0u, 0},
+                {repo, outdir, n_layers, 1u, 0u, 0},
+            };
+            pthread_t th[2];
+            if (pthread_create(&th[0], nullptr, convert_layers_worker, &jobs[0]) != 0 ||
+                pthread_create(&th[1], nullptr, convert_layers_worker, &jobs[1]) != 0) {
+                die("pthread_create failed");
             }
-            fclose(probe);
-            // Reuse the existing decode pipeline by re-invoking ourselves would
-            // be circular; instead call the shared worker below.
-            extern int refmt_decode_layer(const char *st_path, const char *meta_path,
-                                         const char *out_safetensors, const char *out_manifest_line);
-            char out_st[512];
-            snprintf(out_st, sizeof(out_st), "%s/layer_%02u.safetensors", outdir, layer);
-            struct stat ex_st;
-            if (stat(out_st, &ex_st) == 0 && ex_st.st_size > 0) {
-                fprintf(stderr, "refmt: layer %02u output exists, skipping (resume)\n", layer);
-                continue;
-            }
-            // The worker appends one JSON object describing this layer's linears
-            // to out_manifest_line; it also returns the number of linears written.
-            char manifest_line[8192];
-            manifest_line[0] = 0;
-            const int n = refmt_decode_layer(st_path, meta_path, out_st, manifest_line);
-            if (n < 0) {
+            pthread_join(th[0], nullptr);
+            pthread_join(th[1], nullptr);
+            if (jobs[0].failed || jobs[1].failed) {
                 die("layer decode failed");
             }
-            total_linears += (uint32_t)n;
-
-            // sha256 of the produced file (loader verifies when present).
-            (void)0;
-            // The sha256 helper lives in src/util; here we shell out to keep the
-            // converter self-contained. sha256sum is present on every CI image.
-            char cmd[1024];
-            snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -d' ' -f1", out_st);
-            FILE *p = popen(cmd, "r");
-            char hex[65] = "";
-            if (p != nullptr) {
-                if (fgets(hex, sizeof(hex), p) == nullptr) {
-                    hex[0] = 0;
-                }
-                pclose(p);
-            }
-            const size_t flen = strlen(hex);
-            if (flen > 0 && hex[flen - 1] == '\n') hex[flen - 1] = 0;
-
-            struct stat st;
-            if (stat(out_st, &st) != 0) {
-                die("stat output failed");
-            }
-            (void)st.st_size;
-            (void)manifest_line;
+            total_linears = jobs[0].linears + jobs[1].linears;
         }
 
         // Copy the global metadata files the loader/pager will need later.

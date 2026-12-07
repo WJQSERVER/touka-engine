@@ -68,7 +68,7 @@ if(NOT WIN32) # these use POSIX dlfcn.h; Colab/Linux validation only
         list(GET parts 1 src)
         add_executable(${tool} tools/${src})
         target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-        target_link_libraries(${tool} PRIVATE ${CMAKE_DL_LIBS})
+        target_link_libraries(${tool} PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
     endforeach()
     if(TARGET touka_attn_paged_bench)
         target_link_libraries(touka_attn_paged_bench PRIVATE m) # expf/sqrtf oracle
