@@ -1261,6 +1261,302 @@ int refmt_head_decode(const char *st_path, const char *meta_path,
     return (int)nlevels;
 }
 
+// ---- kept-expert conversion (P5a) ----------------------------------------------
+// Kept experts ride in the layer file as format-grouped U32 stacks
+// (gu_ht2_codes [Kg, 2304, wpr], dn_ht3_codes [Kd, 2304, wpr], ...) plus one
+// signs_in vector per direction. Each kept expert decodes to dense fp32, gets
+// the input-side RHT baked (experts have signs_in only, no out_rot), and is
+// requantized to the runtime's 64B-header payload:
+//   [64B hdr][gate I*H][up I*H][down H*I][gate_scale I][up_scale I][down_scale H]
+// (gate = rows 0..I-1 of gu, up = rows I..2I-1 — the official chunk(2) split).
+
+#define EXPERT_I 1152u
+#define EXPERT_H 2304u
+
+typedef struct {
+    int kept;
+    uint32_t gu_fid, gu_loc;
+    uint32_t dn_fid, dn_loc;
+} split_expert_t;
+
+// expert fmt params by official format id (ID_TO_FMT)
+static int expert_fmt_params(uint32_t fid, uint32_t *k, uint32_t *g, uint32_t *K,
+                             uint32_t *hash, char *name, size_t name_cap) {
+    switch (fid) {
+    case 1: *k = 2; *g = 4; *K = 512; *hash = 0x9E3779B1u; snprintf(name, name_cap, "ht2"); return 0;
+    case 2: *k = 3; *g = 2; *K = 1024; *hash = 0x9E3779B1u; snprintf(name, name_cap, "ht3"); return 0;
+    case 6: *k = 4; *g = 1; *K = 4096; *hash = 0u; snprintf(name, name_cap, "rtr4"); return 0;
+    default: return -1; // nvfp4 (7) and others: not converted in P5a
+    }
+}
+
+// Walk the official split.json: layers[i].experts[j]. Entry objects look like
+// {"kept": true, "gu": {"fid": 1, "loc": 0}, "dn": {"fid": 1, "loc": 0}}.
+static uint32_t split_layer_experts(const char *split, uint32_t layer,
+                                    split_expert_t *out, uint32_t cap) {
+    const char *layers = strstr(split, "\"layers\"");
+    if (layers == nullptr) return 0;
+    const char *arr = strchr(layers, '[');
+    if (arr == nullptr) return 0;
+    // walk layer objects
+    uint32_t li = 0;
+    const char *p = arr + 1;
+    while (*p && li <= layer) {
+        // find next '{' (layer object) or ']' (end)
+        while (*p && *p != '{' && *p != ']') p++;
+        if (*p != '{') return 0;
+        int depth = 0;
+        const char *body = p;
+        while (*p) {
+            if (*p == '{') depth++;
+            else if (*p == '}') { depth--; if (depth == 0) { p++; break; } }
+            p++;
+        }
+        if (li == layer) {
+            // this layer object spans [body, p); find its experts array
+            const char *exp = strstr(body, "\"experts\"");
+            if (exp == nullptr || exp >= p) return 0;
+            const char *earr = strchr(exp, '[');
+            if (earr == nullptr || earr >= p) return 0;
+            uint32_t n = 0;
+            const char *q = earr + 1;
+            while (*q && n < cap) {
+                while (*q && *q != '{' && *q != ']') q++;
+                if (*q != '{') break;
+                const char *eobj = q;
+                int ed = 0;
+                while (*q) {
+                    if (*q == '{') ed++;
+                    else if (*q == '}') { ed--; if (ed == 0) { q++; break; } }
+                    q++;
+                }
+                // extract fields from the entry text [eobj, q)
+                char buf[512];
+                const size_t blen = (size_t)(q - eobj);
+                if (blen < sizeof(buf)) {
+                    memcpy(buf, eobj, blen);
+                    buf[blen] = 0;
+                } else {
+                    buf[0] = 0;
+                }
+                split_expert_t *E = &out[n];
+                memset(E, 0, sizeof(*E));
+                E->kept = strstr(buf, "\"kept\": true") != nullptr ||
+                          strstr(buf, "\"kept\":true") != nullptr;
+                // gu block
+                const char *gu = strstr(buf, "\"gu\"");
+                const char *dnb = strstr(buf, "\"dn\"");
+                if (gu != nullptr) {
+                    const char *f = strstr(gu, "\"fid\"");
+                    const char *l = strstr(gu, "\"loc\"");
+                    if (f != nullptr) E->gu_fid = (uint32_t)strtoul(strchr(f, ':') + 1, nullptr, 10);
+                    if (l != nullptr) E->gu_loc = (uint32_t)strtoul(strchr(l, ':') + 1, nullptr, 10);
+                }
+                if (dnb != nullptr) {
+                    const char *f = strstr(dnb, "\"fid\"");
+                    const char *l = strstr(dnb, "\"loc\"");
+                    if (f != nullptr) E->dn_fid = (uint32_t)strtoul(strchr(f, ':') + 1, nullptr, 10);
+                    if (l != nullptr) E->dn_loc = (uint32_t)strtoul(strchr(l, ':') + 1, nullptr, 10);
+                }
+                n++;
+            }
+            return n;
+        }
+        li++;
+    }
+    return 0;
+}
+
+// Decode one stacked expert block: rows [loc*dr, loc*dr+dr) of the (fmt-fit)
+// codes/scales stack, bake the input-side RHT, return malloc'd fp32 [dr, n].
+// dr = m (output rows of this direction: gu 2304, dn 2304), n = input cols.
+static float *decode_expert_block(const st_file_t *st, const char *dir, const char *fmt,
+                                  uint32_t loc, uint32_t m, uint32_t n,
+                                  uint32_t k, uint32_t g, uint32_t K, uint32_t hash) {
+    char codes_name[96], scales_name[96];
+    snprintf(codes_name, sizeof(codes_name), "%s_%s_codes", dir, fmt);
+    snprintf(scales_name, sizeof(scales_name), "%s_%s_scales", dir, fmt);
+    st_tensor_t tc, sc;
+    if (!st_tensor2(st, codes_name, &tc) || !st_tensor2(st, scales_name, &sc)) {
+        return nullptr;
+    }
+    const uint32_t words = (n * k + 31u) / 32u;
+    const size_t row_codes = (size_t)m * words * 4u;
+    if (tc.bytes < (size_t)(loc + 1u) * row_codes) {
+        return nullptr;
+    }
+    const unsigned char *codes_row = tc.data + (size_t)loc * row_codes;
+    // scales: F16 [stack, m] — row slice
+    const unsigned char *sc_row = sc.data + (size_t)loc * m * 2u;
+    float *sc_f32 = (float *)malloc((size_t)m * 4u);
+    if (sc_f32 == nullptr) return nullptr;
+    for (uint32_t r = 0; r < m; r++) {
+        const uint16_t h = *(const uint16_t *)(sc_row + (size_t)r * 2u);
+        const uint32_t sgn = (uint32_t)(h & 0x8000u) << 16;
+        const uint32_t ex = (h >> 10) & 0x1Fu;
+        const uint32_t mant = h & 0x3FFu;
+        const uint32_t bits = (ex == 0) ? sgn : (sgn | ((ex + 112u) << 23) | (mant << 13));
+        memcpy(&sc_f32[r], &bits, 4);
+    }
+    // LUT: global set by fmt
+    const float *lut = lut_for_fmt(fmt);
+    if (lut == nullptr) { free(sc_f32); return nullptr; }
+    float *W = (float *)malloc((size_t)m * n * 4u);
+    if (W == nullptr) { free(sc_f32); return nullptr; }
+    decode_trellis(codes_row, lut, sc_f32, m, n, k, g, K, hash, W);
+    free(sc_f32);
+    return W;
+}
+
+// signs_in for a direction (gu: [2304], dn: [1152]) as fp32
+static float *expert_signs(const st_file_t *st, const char *dir, uint32_t n) {
+    char name[96];
+    snprintf(name, sizeof(name), "%s_signs_in", dir);
+    st_tensor_t sin_t;
+    if (!st_tensor2(st, name, &sin_t) || sin_t.bytes < (size_t)n * 2u) {
+        return nullptr;
+    }
+    float *si = (float *)malloc((size_t)n * 4u);
+    if (si == nullptr) return nullptr;
+    for (uint32_t c = 0; c < n; c++) {
+        const uint16_t h = *(const uint16_t *)(sin_t.data + (size_t)c * 2u);
+        const uint32_t sgn = (uint32_t)(h & 0x8000u) << 16;
+        const uint32_t ex = (h >> 10) & 0x1Fu;
+        const uint32_t mant = h & 0x3FFu;
+        const uint32_t bits = (ex == 0) ? sgn : (sgn | ((ex + 112u) << 23) | (mant << 13));
+        memcpy(&si[c], &bits, 4);
+    }
+    return si;
+}
+
+// Requantize an [rows x cols] fp32 block to int8 rows with per-row scales.
+static void requant_rows(const float *W, uint32_t rows, uint32_t cols,
+                         int8_t *q, float *scales) {
+    for (uint32_t r = 0; r < rows; r++) {
+        float amax = 0.0f;
+        const float *row = W + (size_t)r * cols;
+        for (uint32_t c = 0; c < cols; c++) {
+            const float v = fabsf(row[c]);
+            if (v > amax) amax = v;
+        }
+        const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
+        scales[r] = s;
+        const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+        int8_t *qr = q + (size_t)r * cols;
+        for (uint32_t c = 0; c < cols; c++) {
+            float v = row[c] * inv;
+            v = fminf(127.0f, fmaxf(-127.0f, rintf(v)));
+            qr[c] = (int8_t)v;
+        }
+    }
+}
+
+// Convert one layer's kept experts. Returns the number of payloads written
+// (0 if the layer has no convertible kept experts); payload bytes go to
+// *bytes_out.
+static uint32_t convert_experts_layer(const char *repo, const char *outdir,
+                                      const char *split_text, uint32_t layer,
+                                      uint32_t *ids_out, uint32_t ids_cap,
+                                      unsigned long *bytes_out) {
+    char st_path[512], out_path[512];
+    snprintf(st_path, sizeof(st_path), "%s/layer_%02u_packed.safetensors", repo, layer);
+    snprintf(out_path, sizeof(out_path), "%s/experts_layer_%02u.bin", outdir, layer);
+
+    *bytes_out = 0;
+    split_expert_t ents[128];
+    const uint32_t n_exp = split_layer_experts(split_text, layer, ents, 128u);
+    if (n_exp == 0) return 0;
+
+    st_file_t st;
+    st_load(&st, st_path);
+    load_global_luts(st_path);
+    float *gu_si = expert_signs(&st, "gu", EXPERT_H);
+    float *dn_si = expert_signs(&st, "dn", EXPERT_I);
+
+    FILE *of = fopen(out_path, "wb");
+    if (of == nullptr) {
+        free(gu_si); free(dn_si); free(st.base);
+        return 0;
+    }
+    unsigned long total = 0;
+    uint32_t n_kept = 0;
+    (void)ids_cap;
+    for (uint32_t e = 0; e < n_exp; e++) {
+        if (!ents[e].kept) continue;
+        uint32_t gk, gg, gK, gh, dk, dg, dK, dh;
+        char gfmt[16], dfmt[16];
+        const int gok = expert_fmt_params(ents[e].gu_fid, &gk, &gg, &gK, &gh, gfmt, sizeof(gfmt)) == 0;
+        const int dok = expert_fmt_params(ents[e].dn_fid, &dk, &dg, &dK, &dh, dfmt, sizeof(dfmt)) == 0;
+        const size_t hdr_sz = 64u;
+        const size_t codes_sz = (size_t)2u * EXPERT_I * EXPERT_H + (size_t)EXPERT_H * EXPERT_I;
+        const size_t sc_sz = (size_t)(2u * EXPERT_I + EXPERT_H) * 4u;
+        const size_t payload_sz = hdr_sz + codes_sz + sc_sz;
+        if (!gok || !dok || gu_si == nullptr || dn_si == nullptr) {
+            // not convertible in P5a (nvfp4 etc.): emit a zero payload so the
+            // runtime pointer table stays dense
+            unsigned char *z = (unsigned char *)calloc(payload_sz, 1);
+            if (z != nullptr) fwrite(z, 1, payload_sz, of);
+            free(z);
+            total += payload_sz;
+            if (n_kept < ids_cap) ids_out[n_kept++] = e;
+            continue;
+        }
+        // gu: [2304, 2304], input side n=2304
+        float *Wg = decode_expert_block(&st, "gu", gfmt, ents[e].gu_loc,
+                                        EXPERT_H, EXPERT_H, gk, gg, gK, gh);
+        // dn: [2304, 1152], input side n=1152
+        float *Wd = decode_expert_block(&st, "dn", dfmt, ents[e].dn_loc,
+                                        EXPERT_H, EXPERT_I, dk, dg, dK, dh);
+        if (Wg != nullptr && Wd != nullptr) {
+            apply_rht(Wg, EXPERT_H, EXPERT_H, gu_si, nullptr);
+            apply_rht(Wd, EXPERT_H, EXPERT_I, dn_si, nullptr);
+            unsigned char *payload = (unsigned char *)malloc(payload_sz);
+            if (payload != nullptr) {
+                memset(payload, 0, payload_sz);
+                uint32_t *h = (uint32_t *)payload;
+                h[0] = 0x51385154u; // PACK_MAGIC
+                h[1] = 1u;          // version
+                h[2] = EXPERT_H;    // H
+                h[3] = EXPERT_I;    // I
+                h[4] = (uint32_t)hdr_sz;                          // gate_off
+                h[5] = (uint32_t)(hdr_sz + (size_t)EXPERT_I * EXPERT_H);      // up_off
+                h[6] = (uint32_t)(hdr_sz + 2u * (size_t)EXPERT_I * EXPERT_H); // down_off
+                h[7] = (uint32_t)(hdr_sz + codes_sz);              // gate_scale
+                h[8] = (uint32_t)(hdr_sz + codes_sz + (size_t)EXPERT_I * 4u); // up_scale
+                h[9] = (uint32_t)(hdr_sz + codes_sz + 2u * (size_t)EXPERT_I * 4u); // down_scale
+                requant_rows(Wg, EXPERT_I, EXPERT_H,
+                             (int8_t *)(payload + hdr_sz),
+                             (float *)(payload + hdr_sz + codes_sz));
+                requant_rows(Wg + (size_t)EXPERT_I * EXPERT_H, EXPERT_I, EXPERT_H,
+                             (int8_t *)(payload + h[5]),
+                             (float *)(payload + h[8]));
+                requant_rows(Wd, EXPERT_H, EXPERT_I,
+                             (int8_t *)(payload + h[6]),
+                             (float *)(payload + h[9]));
+                fwrite(payload, 1, payload_sz, of);
+                free(payload);
+                total += payload_sz;
+                if (n_kept < ids_cap) ids_out[n_kept++] = e;
+            }
+        } else {
+            // decode failure: zero payload keeps the pointer table dense
+            unsigned char *z = (unsigned char *)calloc(payload_sz, 1);
+            if (z != nullptr) fwrite(z, 1, payload_sz, of);
+            free(z);
+            total += payload_sz;
+            if (n_kept < ids_cap) ids_out[n_kept++] = e;
+        }
+        free(Wg);
+        free(Wd);
+    }
+    fclose(of);
+    free(gu_si);
+    free(dn_si);
+    free(st.base);
+    *bytes_out = total;
+    return n_kept;
+}
+
 // ---- parallel layer conversion (convert branch) --------------------------------
 typedef struct {
     const char *repo;
@@ -1710,6 +2006,54 @@ int main(int argc, char **argv) {
             (void)head_out;
         }
 
+        // ---- kept experts (P5a): decode + RHT bake + payload files ----
+        {
+            char sj_src[512];
+            snprintf(sj_src, sizeof(sj_src), "%s/split.json", repo);
+            FILE *sf = fopen(sj_src, "rb");
+            if (sf == nullptr) {
+                fprintf(stderr, "refmt: official split.json missing — no expert conversion\n");
+            } else {
+                fseek(sf, 0, SEEK_END);
+                const long ssz = ftell(sf);
+                fseek(sf, 0, SEEK_SET);
+                char *split_text = xmalloc((size_t)ssz + 1);
+                if (fread(split_text, 1, (size_t)ssz, sf) != (size_t)ssz) {
+                    die("short official split.json read");
+                }
+                split_text[ssz] = 0;
+                fclose(sf);
+
+                char man_path[512];
+                snprintf(man_path, sizeof(man_path), "%s/experts_manifest.json", outdir);
+                FILE *mj = fopen(man_path, "wb");
+                if (mj == nullptr) die("cannot write experts_manifest.json");
+                fprintf(mj, "{\n  \"payload_bytes\": %zu,\n  \"layers\": [\n",
+                        (size_t)(2u * EXPERT_I * EXPERT_H + (size_t)EXPERT_H * EXPERT_I +
+                                 (size_t)(2u * EXPERT_I + EXPERT_H) * 4u + 64u));
+                int first_l = 1;
+                for (uint32_t layer = 0; layer < n_layers; layer++) {
+                    uint32_t ids[128];
+                    unsigned long bytes = 0;
+                    const uint32_t nk = convert_experts_layer(repo, outdir, split_text,
+                                                              layer, ids, 128u, &bytes);
+                    if (nk == 0) continue;
+                    if (!first_l) fprintf(mj, ",\n");
+                    first_l = 0;
+                    fprintf(mj, "    {\"layer\": %u, \"expert_ids\": [", layer);
+                    for (uint32_t x = 0; x < nk; x++) {
+                        fprintf(mj, "%s%u", x ? ", " : "", ids[x]);
+                    }
+                    fprintf(mj, "]}");
+                    fprintf(stderr, "refmt: layer %02u experts: %u payloads (%lu MiB)\n",
+                            layer, nk, bytes >> 20);
+                }
+                fprintf(mj, "\n  ]\n}\n");
+                fclose(mj);
+                free(split_text);
+            }
+        }
+
         // ---- cold experts: copy cold.bin + emit experts.json ----
         // The official split.json has layers[].experts[] with kept/cold and
         // cold.bin off/len. We copy cold.bin as-is and emit a simple
@@ -1720,6 +2064,15 @@ int main(int argc, char **argv) {
             snprintf(cold_dst, sizeof(cold_dst), "%s/cold.bin", outdir);
             snprintf(exp_dst, sizeof(exp_dst), "%s/experts.json", outdir);
             FILE *in = fopen(cold_src, "rb");
+            if (in == nullptr) {
+                // official cold data lives in per-layer layer_XX_cold.bin files
+                // (not yet fetched) — write a 0-byte placeholder so the loader's
+                // fallback open succeeds and cold experts contribute zero
+                FILE *zp = fopen(cold_dst, "wb");
+                if (zp != nullptr) fclose(zp);
+                fprintf(stderr, "refmt: WARNING cold.bin missing (per-layer cold files "
+                                "not supported yet) — wrote 0-byte placeholder\n");
+            }
             if (in != nullptr) {
                 FILE *out = fopen(cold_dst, "wb");
                 if (out != nullptr) {
@@ -1805,6 +2158,28 @@ int main(int argc, char **argv) {
             fprintf(sj,
                     "    { \"path\": \"lm_head.safetensors\", \"bytes\": %lld, \"sha256\": \"%s\" }",
                     (long long)lmst.st_size, hex);
+        }
+        // per-layer expert payload files
+        for (uint32_t layer = 0; layer < n_layers; layer++) {
+            char ep[512];
+            snprintf(ep, sizeof(ep), "%s/experts_layer_%02u.bin", outdir, layer);
+            struct stat est;
+            if (stat(ep, &est) != 0) continue;
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -d' ' -f1", ep);
+            FILE *pp = popen(cmd, "r");
+            char hex[65] = "";
+            if (pp != nullptr) {
+                if (fgets(hex, sizeof(hex), pp) == nullptr) hex[0] = 0;
+                pclose(pp);
+            }
+            const size_t flen = strlen(hex);
+            if (flen > 0 && hex[flen - 1] == '\n') hex[flen - 1] = 0;
+            if (!first_file) fprintf(sj, ",\n");
+            first_file = 0;
+            fprintf(sj,
+                    "    { \"path\": \"experts_layer_%02u.bin\", \"bytes\": %lld, \"sha256\": \"%s\" }",
+                    layer, (long long)est.st_size, hex);
         }
         // aux files
         const char *aux2[] = {"luts.safetensors", "routers_effort0.safetensors",

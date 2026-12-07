@@ -44,7 +44,10 @@ typedef struct {
 typedef struct {
     touka_buf_t q, k, v, o;      // attention projections (packed int8)
     touka_buf_t moe_ptrs_dev;    // device array of expert payload pointers
-    const float *moe_ptrs[MAX_EXPERTS];
+    touka_buf_t moe_bufs[MAX_EXPERTS]; // one packed payload per expert id
+                                       // (kept: real weights; cold/unconverted:
+                                       // shared zero payload → zero output).
+                                       // moe_bufs[0] != nullptr ⇒ MoE armed. 
     touka_buf_t router_w;        // [n_experts x HIDDEN] F16 (device, kept for reference)
     touka_buf_t router_bias;     // [n_experts] F32
     float *router_host;          // [n_experts x HIDDEN] fp32 (host fallback)
@@ -338,6 +341,95 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         // The converter's layer decoder already converts kept experts, so
         // the runtime only needs the cold ones — and those are fetched from
         // cold.bin on demand.
+    }
+
+    // ---- kept-expert payloads (P5a) ----
+    const touka_tensor_ops_t *ops = cfg->backend;
+    // experts_manifest.json: {"layers": [{"layer": N, "expert_ids": [...]}, ...]}
+    // experts_layer_XX.bin: one 64B-header packed payload per kept expert,
+    // listed in the same order. Every expert id of a converted layer gets a
+    // buffer (cold/unconverted ids share a zero payload → zero contribution),
+    // so the MoE dispatch pointer table stays dense.
+    {
+        char man_path[512];
+        snprintf(man_path, sizeof(man_path), "%s/experts_manifest.json", cfg->repo_dir);
+        FILE *mf = fopen(man_path, "rb");
+        if (mf == nullptr) {
+            TOUKA_LOGW("forward: no experts_manifest.json — MoE runs without experts");
+        } else {
+            fseek(mf, 0, SEEK_END);
+            const long msz2 = ftell(mf);
+            fseek(mf, 0, SEEK_SET);
+            char *mtxt = (char *)malloc((size_t)msz2 + 1);
+            if (mtxt == nullptr) {
+                fclose(mf);
+            } else {
+                const size_t rd = fread(mtxt, 1, (size_t)msz2, mf);
+                mtxt[rd] = 0;
+                fclose(mf);
+                const size_t payload_bytes =
+                    64u + 2u * (size_t)1152u * 2304u + (size_t)2304u * 1152u +
+                    (size_t)(2u * 1152u + 2304u) * 4u;
+                void *pin = ops->pinned_alloc(payload_bytes);
+                for (uint32_t layer = 0; layer < cfg->n_layers && layer < MAX_LAYERS; layer++) {
+                    layer_weights_t *L = &fw->layers[layer];
+                    // zero payload first (shared by cold ids of this layer)
+                    touka_buf_t zbuf = nullptr;
+                    {
+                        void *zh = ops->pinned_alloc(payload_bytes);
+                        if (zh != nullptr) {
+                            memset(zh, 0, payload_bytes);
+                            zbuf = upload_buf(ops, zh, payload_bytes);
+                            ops->pinned_free(zh);
+                        }
+                    }
+                    // locate this layer's object in the manifest
+                    char needle[32];
+                    snprintf(needle, sizeof(needle), "\"layer\": %u", layer);
+                    const char *lobj = strstr(mtxt, needle);
+                    if (lobj == nullptr) {
+                        TOUKA_LOGW("forward: layer %u not in experts manifest", layer);
+                        continue;
+                    }
+                    const char *idsk = strstr(lobj, "\"expert_ids\"");
+                    const char *ia = (idsk != nullptr) ? strchr(idsk, '[') : nullptr;
+                    if (ia == nullptr) continue;
+                    char ep_path[512];
+                    snprintf(ep_path, sizeof(ep_path), "%s/experts_layer_%02u.bin",
+                             cfg->repo_dir, layer);
+                    FILE *ef = fopen(ep_path, "rb");
+                    if (ef == nullptr) {
+                        TOUKA_LOGW("forward: layer %u payload file missing", layer);
+                        continue;
+                    }
+                    uint32_t n_armed = 0;
+                    const char *r = ia + 1;
+                    while (*r && *r != ']' && n_armed < MAX_EXPERTS) {
+                        while (*r && (*r == ' ' || *r == ',')) r++;
+                        if (*r == ']' || *r == 0) break;
+                        const uint32_t id = (uint32_t)strtoul(r, (char **)&r, 10);
+                        if (id >= MAX_EXPERTS) continue;
+                        if (pin != nullptr && fseek(ef, (long)n_armed * (long)payload_bytes,
+                                                    SEEK_SET) == 0 &&
+                            fread(pin, 1, payload_bytes, ef) == payload_bytes) {
+                            L->moe_bufs[id] = upload_buf(ops, pin, payload_bytes);
+                            if (L->moe_bufs[id] != nullptr) n_armed++;
+                        }
+                    }
+                    fclose(ef);
+                    // fill the remaining ids with the zero payload
+                    if (zbuf != nullptr) {
+                        for (uint32_t e = 0; e < MAX_EXPERTS; e++) {
+                            if (L->moe_bufs[e] == nullptr) L->moe_bufs[e] = zbuf;
+                        }
+                    }
+                    TOUKA_LOGI("forward: layer %u experts armed (%u/%u payloads)",
+                               layer, n_armed, MAX_EXPERTS);
+                }
+                if (pin != nullptr) ops->pinned_free(pin);
+                free(mtxt);
+            }
+        }
     }
 
     // Routers: the official routers_effort0.safetensors carries one
@@ -645,9 +737,9 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     }
 
     // 5) MoE experts (packed int8, batched dispatch)
-    if (L->moe_ptrs_dev != nullptr) {
+    if (L->moe_bufs[0] != nullptr) {
         st = ops->trellis_moe_fused(d_norm, fw->scratch_rlogits,
-                                    (const touka_buf_t *)L->moe_ptrs, L->ids, L->top_k,
+                                    L->moe_bufs, L->ids, L->top_k,
                                     HIDDEN, INTERMEDIATE, layer, 0);
         if (st != TOUKA_OK) {
             return st;
