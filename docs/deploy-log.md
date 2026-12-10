@@ -60,3 +60,21 @@ lm_head packed int8（461 MB，首次真实加载）→ 输出。
 HTTP/2 err 92 循环、0 MB/s）。curl 加固（--retry 8 -C - + 大小校验）已推送；
 rescue 断点续传未能抗住限速。**会话已释放**（卫生规则），自动化每 20 分钟
 重试，下次窗口自动完成部署 + P5a 验证。
+
+## 2026-12-08（深夜）：P5a 验证推进至最后一公里
+
+23:07 会话（VM 存活 ~75 分钟）完整走通：
+- curl 加固生效：下载 6 分钟零损坏 ✓
+- convert 全链 ✓（层 4-7.5 s/ea + **experts payloads 24 层全生成**，每层 24-48
+  payloads / 182-365 MiB，总量 ~7.2 GB）
+- loader 层全通：split.json 51 条（24 层 + 24 experts + lm_head + aux）逐一
+  mmap + sha256 校验通过（repo_open -> OK）
+
+**新修复**：
+- cold.bin 占位必须 >=4 字节（pal 的 mmap 4 字节下限；0 字节 = EINVAL =
+  FORMAT）——此 bug 曾让 15:38 之后的所有 repo_open 失败
+- experts manifest 的 layer 前缀匹配（"layer": 1 误配 "layer": 12）
+
+**剩余**：H2D 加载（7.2 GB @ PCIe ~6-8 GB/s ≈ 12-15 min）+ 推理——总窗口
+需求 ~50 分钟，贴着 VM 寿命上限（~75 min 上限但回收随机）。全流程已无状态
+损失（脚本全自动 + resume），等下一个无事故窗口。
