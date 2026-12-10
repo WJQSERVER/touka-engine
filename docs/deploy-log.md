@@ -78,3 +78,31 @@ rescue 断点续传未能抗住限速。**会话已释放**（卫生规则），
 **剩余**：H2D 加载（7.2 GB @ PCIe ~6-8 GB/s ≈ 12-15 min）+ 推理——总窗口
 需求 ~50 分钟，贴着 VM 寿命上限（~75 min 上限但回收随机）。全流程已无状态
 损失（脚本全自动 + resume），等下一个无事故窗口。
+
+## 2026-12-10：MoE + attention 门控全链修复（4 个结构 bug）
+
+golden 对拍（官方 python reference vs 我的 payload，layer 0 expert 0）：
+- dn/gu 解码 + RHT 烘焙 **完全正确**（rel err 3.6-3.8% = int8 噪声；
+  gate=行 0..1151 chunk(2) 确认，alt 分割误差 10×）
+
+修复序列（每项都改变了输出形态）：
+| # | bug | 修复 |
+|---|-----|------|
+| 1 | MoE payload magic 用了 PACK_MAGIC（TQ85Q）而 plugin 按 TQ8M 分派 int8/fp32 | 0x514D3854；曾导致 fp32 kernel 读 int8 |
+| 2 | kernel 缺 softcapped SwiGLU | tanh(g/4)·4 × sigmoid(g) × tanh(u/25)·25 |
+| 3 | dispatch 传全 128 buf 表，plugin 按选择序索引 → 每 token 永远用 experts 0..7 | 调用前按 ids gather |
+| 4 | router 权重用 softmax(logits)；官方是 sigmoid 归一化 | 1/(1+e^-l) 归一 |
+| 5 | **block 结构**：MoE 读 attention 前的 norm + 残差双重错误 | 官方 pre-norm×2：h+=attn(norm(h)); h+=moe(norm(h)) |
+| 6 | **o_gate 从未接线**（96/96 只含 q/k/v/o） | 第 5 投影加载 + gate_mul_dev kernel（attn×sigmoid(gate)） |
+
+输出演化：`!!!!!!!!` →（magic）`!!!!!!!!` →（softcap）不同乱码 →（gather+sigmoid）
+→（pre-norm×2）多语言词汇 →（**o_gate**）"relevante ... discusses aqueles"
+——**完整词汇与形态学开始出现**。TPS 20.9（MoE 在跑）。
+
+### 剩余缺口（按预期影响）
+1. rel_pos_bias（20/24 线性 attention 层的位置偏置，未加载未接线）
+2. loop message gates（12 core × 3 passes 的 {q,k,v,mlp}_message_gate，
+   loop_gate_rank=64——当前 48 execs 是裸重复）
+3. nvfp4 专家（93/1059 个零 payload）+ per-layer cold.bin 分页
+4. final_logit_softcapping（30.0）
+5. l18_memory_ram/flash 的接线
