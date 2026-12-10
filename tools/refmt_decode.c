@@ -2116,12 +2116,16 @@ int main(int argc, char **argv) {
             FILE *in = fopen(cold_src, "rb");
             if (in == nullptr) {
                 // official cold data lives in per-layer layer_XX_cold.bin files
-                // (not yet fetched) — write a 0-byte placeholder so the loader's
-                // fallback open succeeds and cold experts contribute zero
+                // (not yet fetched). The placeholder must be >= 4 bytes: the
+                // POSIX pal mmaps tiny files at a 4-byte floor, and a declared
+                // size of 0 would fail mmap (EINVAL) with TOUKA_ERR_FORMAT.
                 FILE *zp = fopen(cold_dst, "wb");
-                if (zp != nullptr) fclose(zp);
+                if (zp != nullptr) {
+                    fwrite("\0\0\0\0", 1, 4u, zp);
+                    fclose(zp);
+                }
                 fprintf(stderr, "refmt: WARNING cold.bin missing (per-layer cold files "
-                                "not supported yet) — wrote 0-byte placeholder\n");
+                                "not supported yet) — wrote 4-byte placeholder\n");
             }
             if (in != nullptr) {
                 FILE *out = fopen(cold_dst, "wb");
