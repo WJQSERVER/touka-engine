@@ -106,3 +106,30 @@ golden 对拍（官方 python reference vs 我的 payload，layer 0 expert 0）�
 3. nvfp4 专家（93/1059 个零 payload）+ per-layer cold.bin 分页
 4. final_logit_softcapping（30.0）
 5. l18_memory_ram/flash 的接线
+
+## 2026-12-10（深夜 2）：尺度修复 + 诊断基建
+
+- **route_scale 8.0** 落地 kernel（官方 config route_scale: 8.0 确认，
+  w/sum × 8）——第一次部署后输出变为符号乱码 = MoE ×8 放大既有偏差
+- **final_logit_softcapping 30** 落地（tanh 单调不改 argmax——乱码变化
+  说明 logits 存在爆炸/NaN，softcap 后的平坦区被采样命中）
+- **TOUKA_DEBUG_LOGITS** env 开关（打印 logit min/max/absmax）——下次
+  会话一次即可确认爆炸源头
+- 判定 N/A：message gates（官方量化版权重不含 gate 模块——裸 3 passes
+  即官方行为）、l18_memory（tree-attention 投机解码加速结构 +
+  bypass_l18_on_effort0=true）
+- **embed scale 确认已正确实现**（per-row fp32 @ scales_offset）
+- **层映射确认已正确**（core 6..17 ×3 = 48 execs）
+
+### 运维教训（新增）
+- exec shell 是 dash：无 `source`；单引号 bash -c 丢失外层变量
+- pkill -f 的目标串若出现在自身命令行（如 `build/src/touka serve`）会
+  自杀——改用 pgrep PID 列表 + kill
+- exec 通道在 VM 高负载（H2D/编译）时碎片化严重——诊断数据应走
+  HTTP 通道（/v1/debug 端点）而非 exec 输出
+- VM 实际寿命 65-75 分钟，H2D/编译各占一段——单会话调试预算极紧
+
+### 下轮优先
+1. `/v1/debug` HTTP 诊断端点（logits/hidden 统计，绕过 exec 通道）
+2. 用 logits 统计定位爆炸层（TOUKA_DEBUG_LOGITS 已就绪）
+3. rel_pos_bias 接线（20 线性层的打分偏置）
