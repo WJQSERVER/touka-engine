@@ -1203,20 +1203,16 @@ __global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigne
     if (threadIdx.x != 0 || blockIdx.x != 0) {
         return;
     }
-    float lmax = -INFINITY;
-    for (unsigned k = 0; k < top_k; ++k) {
-        const float l = logits[ids[k]];
-        wts[k] = l;
-        if (l > lmax) {
-            lmax = l;
-        }
-    }
+    // official route_top8 (model.py): the routing weight is the raw
+    // sigmoid score of the selected expert, normalized over the top-k set
+    // (NOT a softmax over logits — sigmoid keeps linear proportion).
     float sum = 0.0f;
     for (unsigned k = 0; k < top_k; ++k) {
-        wts[k] = __expf(wts[k] - lmax);
+        const float l = logits[ids[k]];
+        wts[k] = 1.0f / (1.0f + __expf(-l));
         sum += wts[k];
     }
-    const float inv = 1.0f / sum;
+    const float inv = 1.0f / (sum + 1e-20f);
     for (unsigned k = 0; k < top_k; ++k) {
         wts[k] *= inv;
     }
