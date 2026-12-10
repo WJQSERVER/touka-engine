@@ -739,8 +739,16 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
 
     // 5) MoE experts (packed int8, batched dispatch)
     if (L->moe_bufs[0] != nullptr) {
+        // the plugin indexes expert_ptrs[k] as the k-th SELECTED expert —
+        // gather the routed ids' buffers before the call (passing the full
+        // table would make every token use experts 0..top_k-1 regardless of
+        // the router decision)
+        touka_buf_t selected[MAX_EXPERTS];
+        for (uint32_t k = 0; k < L->top_k && k < MAX_EXPERTS; k++) {
+            selected[k] = L->moe_bufs[L->ids[k]];
+        }
         st = ops->trellis_moe_fused(d_norm, fw->scratch_rlogits,
-                                    L->moe_bufs, L->ids, L->top_k,
+                                    selected, L->ids, L->top_k,
                                     HIDDEN, INTERMEDIATE, layer, 0);
         if (st != TOUKA_OK) {
             return st;
