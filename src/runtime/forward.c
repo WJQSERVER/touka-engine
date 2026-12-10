@@ -673,6 +673,57 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         return st;
     }
 
+    // 4a) attention residual: hidden += o_out
+    if (fw->residual_add != nullptr) {
+        if (L->o != nullptr) {
+            const touka_status_t r1 = fw->residual_add(
+                (float *)buf_payload_of_dev(fw, d_hidden),
+                (const float *)buf_payload_of_dev(fw, d_o), HIDDEN);
+            if (r1 != TOUKA_OK) {
+                return r1;
+            }
+        }
+    } else {
+        void *pin = ops->pinned_alloc(hbytes);
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        void *pin2 = ops->pinned_alloc(hbytes);
+        (void)ops->d2h_async(pin2, d_o, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        float *acc = (float *)malloc(hbytes);
+        memcpy(acc, pin, hbytes);
+        for (uint32_t i = 0; i < HIDDEN; i++) acc[i] += ((float *)pin2)[i];
+        memcpy(pin, acc, hbytes);
+        (void)ops->h2d_async(d_hidden, 0, pin, hbytes, 0);
+        ops->pinned_free(pin);
+        ops->pinned_free(pin2);
+        free(acc);
+    }
+
+    // 4b) SECOND pre-norm (official pre-norm x2: MoE reads norm(h after attn))
+    if (fw->rmsnorm != nullptr) {
+        const touka_status_t rst = fw->rmsnorm(
+            (float *)buf_payload_of_dev(fw, d_norm),
+            (const float *)buf_payload_of_dev(fw, d_hidden), nullptr, HIDDEN);
+        if (rst != TOUKA_OK) {
+            return rst;
+        }
+    } else {
+        void *pin = ops->pinned_alloc(hbytes);
+        if (pin == nullptr) {
+            return TOUKA_ERR_NOMEM;
+        }
+        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
+        (void)ops->sync_stream(0);
+        vec_rmsnorm((const float *)pin, (float *)pin, nullptr, HIDDEN);
+        (void)ops->h2d_async(d_norm, 0, pin, hbytes, 0);
+        ops->pinned_free(pin);
+    }
+
+    // 4c) router (reads the SECOND norm output)
     // 4) MoE: device router -> device top-8 -> batched experts (packed int8)
     if (L->router_packed != nullptr) {
         touka_buf_t d_rlogits = fw->scratch_rlogits;
@@ -737,6 +788,8 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         }
     }
 
+    // 4d) MoE experts (packed int8, batched dispatch) — the fused kernel adds
+    // its reduced output into hidden itself (k_moe_reduce_fp32)
     // 5) MoE experts (packed int8, batched dispatch)
     if (L->moe_bufs[0] != nullptr) {
         // the plugin indexes expert_ptrs[k] as the k-th SELECTED expert —
@@ -755,7 +808,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         }
     }
 
-    // 6) residuals on device: hidden += o_out; hidden += moe_out (norm_out)
+
     if (fw->residual_add != nullptr) {
         if (L->o != nullptr) {
             const touka_status_t r1 = fw->residual_add(
