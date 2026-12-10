@@ -1212,7 +1212,8 @@ __global__ void k_moe_router_fp32(float *wts, const float *logits, const unsigne
         wts[k] = 1.0f / (1.0f + __expf(-l));
         sum += wts[k];
     }
-    const float inv = 1.0f / (sum + 1e-20f);
+    // official route_top8 scales the normalized weights by route_scale (8.0)
+    const float inv = 8.0f / (sum + 1e-20f);
     for (unsigned k = 0; k < top_k; ++k) {
         wts[k] *= inv;
     }

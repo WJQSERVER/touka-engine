@@ -992,6 +992,14 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         (void)fw->ops->sync_stream(0);
         memcpy(out_logits, pin, vocab * sizeof(float));
         fw->ops->pinned_free(pin);
+        // official final_logit_softcapping (config: 30.0) — applied before the
+        // caller's softmax: logits = tanh(logits / 30) * 30
+        {
+            const float cap = 30.0f;
+            for (size_t i = 0; i < vocab; i++) {
+                out_logits[i] = tanhf(out_logits[i] / cap) * cap;
+            }
+        }
         fw->ops->buf_free(d_logits);
         fw->stats.eval_ms += (now_seconds_impl() - fw->eval_t0) * 1e3;
     } else {
