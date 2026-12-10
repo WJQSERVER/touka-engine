@@ -2642,6 +2642,21 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_rmsnorm_dev(
     return (int)cudaGetLastError();
 }
 
+// gated attention: dAttn *= sigmoid(dGate) (model.py gate_mul)
+__global__ void k_gate_sigmoid_mul(float *dAttn, const float *dGate, uint32_t n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dAttn[i] *= 1.0f / (1.0f + __expf(-dGate[i]));
+    }
+}
+
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_gate_mul_dev(
+    float *dAttn, const float *dGate, uint32_t n) {
+    if (dAttn == nullptr || dGate == nullptr || n == 0) return -1;
+    k_gate_sigmoid_mul<<<(n + 255u) / 256u, 256>>>(dAttn, dGate, n);
+    return (int)cudaGetLastError();
+}
+
 extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_residual_dev(
     float *dAcc, const float *dAdd, uint32_t n) {
     if (dAcc == nullptr || dAdd == nullptr || n == 0) return -1;

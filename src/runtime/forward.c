@@ -43,6 +43,7 @@ typedef struct {
 
 typedef struct {
     touka_buf_t q, k, v, o;      // attention projections (packed int8)
+    touka_buf_t o_gate;          // attention output gate (QDIM, packed int8)
     touka_buf_t moe_ptrs_dev;    // device array of expert payload pointers
     touka_buf_t moe_bufs[MAX_EXPERTS]; // one packed payload per expert id
                                        // (kept: real weights; cold/unconverted:
@@ -86,6 +87,8 @@ struct touka_forward {
     touka_buf_t lin_state[MAX_LAYERS];
     // device scratch buffers (reused by every layer; allocated at init)
     touka_buf_t scratch_norm, scratch_q, scratch_k, scratch_v, scratch_o, scratch_moe;
+    touka_buf_t scratch_gate;         // QDIM gate logits (o_gate gemv output)
+    int (*gate_mul)(float *, const float *, uint32_t); // plugin-private
     touka_buf_t scratch_attn; // QDIM floats (attention output, 24 heads x 128)
     touka_buf_t scratch_rlogits, scratch_ids, scratch_w;
     // persistent device hidden state (the token's hidden vector, GPU-resident)
@@ -263,18 +266,20 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         "self_attn_k_proj_linear",
         "self_attn_v_proj_linear",
         "self_attn_o_proj_linear",
+        "self_attn_o_proj_gate_proj",
         nullptr,
     };
-    touka_buf_t *dst[MAX_LAYERS][4];
+    touka_buf_t *dst[MAX_LAYERS][5];
     for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
         dst[l][0] = &fw->layers[l].q;
         dst[l][1] = &fw->layers[l].k;
         dst[l][2] = &fw->layers[l].v;
         dst[l][3] = &fw->layers[l].o;
+        dst[l][4] = &fw->layers[l].o_gate;
     }
     uint32_t loaded_proj = 0;
     for (uint32_t l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
-        for (uint32_t pi = 0; pi < 4u; pi++) {
+        for (uint32_t pi = 0; pi < 5u; pi++) {
             // try every naming variant the converter has ever emitted, in
             // order of preference (defensive: the exact name depends on the
             // converter version that produced the repo)
@@ -524,6 +529,10 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     if (touka_backend_symbol("touka_tensor_top8_dev", &sym) == TOUKA_OK) {
         memcpy(&fw->top8, &sym, sizeof(fw->top8));
     }
+    if (touka_backend_symbol("touka_tensor_gate_mul_dev", &sym) == TOUKA_OK) {
+        memcpy(&fw->gate_mul, &sym, sizeof(fw->gate_mul));
+    }
+    fw->scratch_gate = fw->ops->buf_alloc(QDIM * sizeof(float), 0);
 
     fw->stats.load_ms = (now_seconds_impl() - fw->load_t0) * 1e3;
     TOUKA_LOGI("forward: load time %.2f ms", fw->stats.load_ms);
@@ -671,6 +680,23 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     }
     if (st != TOUKA_OK) {
         return st;
+    }
+
+    // 3b) gated attention: attn *= sigmoid(o_gate(norm)) (official gate_mul)
+    if (L->o_gate != nullptr && fw->gate_mul != nullptr) {
+        if (fw->scratch_gate != nullptr) {
+            const touka_status_t gst = ops->trellis_gemv(
+                fw->scratch_gate, L->o_gate, d_norm, QDIM, HIDDEN, 0);
+            if (gst != TOUKA_OK) {
+                return gst;
+            }
+            const touka_status_t gmul = fw->gate_mul(
+                (float *)buf_payload_of_dev(fw, fw->scratch_attn),
+                (const float *)buf_payload_of_dev(fw, fw->scratch_gate), QDIM);
+            if (gmul != TOUKA_OK) {
+                return gmul;
+            }
+        }
     }
 
     // 4a) attention residual: hidden += o_out
