@@ -1375,7 +1375,12 @@ __global__ void k_moe_gateup_i8(const float *hidden, const float *const *eptrs,
     if (lane == 0u) {
         g *= sg[row];
         u *= su[row];
-        act[static_cast<size_t>(k_idx) * I + row] = (g / (1.0f + __expf(-g))) * u;
+        // official softcapped SwiGLU (model.py: softcapped_swiglu):
+        //   softcap(x,c) = tanh(x/c) * c, gate_cap 4.0, up_cap 25.0;
+        // the sigmoid uses the RAW (uncapped) gate.
+        const float gc = tanhf(g / 4.0f) * 4.0f;
+        const float uc = tanhf(u / 25.0f) * 25.0f;
+        act[static_cast<size_t>(k_idx) * I + row] = (gc / (1.0f + __expf(-g))) * uc;
     }
 }
 
