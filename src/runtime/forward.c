@@ -999,6 +999,15 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
             for (size_t i = 0; i < vocab; i++) {
                 out_logits[i] = tanhf(out_logits[i] / cap) * cap;
             }
+            if (getenv("TOUKA_DEBUG_LOGITS") != nullptr) {
+                float mx = -INFINITY, mn = INFINITY, amx = 0.0f;
+                for (size_t i = 0; i < vocab; i++) {
+                    if (out_logits[i] > mx) mx = out_logits[i];
+                    if (out_logits[i] < mn) mn = out_logits[i];
+                    if (fabsf(out_logits[i]) > amx) amx = fabsf(out_logits[i]);
+                }
+                TOUKA_LOGI("logits: min=%.3f max=%.3f absmax=%.3f", mn, mx, amx);
+            }
         }
         fw->ops->buf_free(d_logits);
         fw->stats.eval_ms += (now_seconds_impl() - fw->eval_t0) * 1e3;
