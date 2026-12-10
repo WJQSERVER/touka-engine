@@ -1528,7 +1528,9 @@ static uint32_t convert_experts_layer(const char *repo, const char *outdir,
             if (payload != nullptr) {
                 memset(payload, 0, payload_sz);
                 uint32_t *h = (uint32_t *)payload;
-                h[0] = 0x51385154u; // PACK_MAGIC
+                // the MoE payload carries its own magic (TQ8M) — the plugin
+                // dispatches fp32 vs int8 kernels by reading it
+                h[0] = 0x514D3854u; // TOUKA_PACK_MOE_MAGIC
                 h[1] = 1u;          // version
                 h[2] = EXPERT_H;    // H
                 h[3] = EXPERT_I;    // I
