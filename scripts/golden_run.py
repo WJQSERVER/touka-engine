@@ -9,7 +9,8 @@ def sh(cmd):
 body = open("/dev/stdin").read() if False else None
 runner = r'''
 import subprocess
-src = open("/content/touka-engine/scripts/golden_ht3_v2.py").read()
+import urllib.request
+src = urllib.request.urlopen("https://raw.githubusercontent.com/WJQSERVER/touka-engine/main/scripts/golden_ht3_v2.py").read().decode()
 open("/tmp/g_run.py", "w").write(src)
 r = subprocess.run(["python3", "/tmp/g_run.py"], capture_output=True, text=True)
 print(r.stdout[-1200:])
