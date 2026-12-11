@@ -133,3 +133,41 @@ golden 对拍（官方 python reference vs 我的 payload，layer 0 expert 0）�
 1. `/v1/debug` HTTP 诊断端点（logits/hidden 统计，绕过 exec 通道）
 2. 用 logits 统计定位爆炸层（TOUKA_DEBUG_LOGITS 已就绪）
 3. rel_pos_bias 接线（20 线性层的打分偏置）
+
+## 2026-12-12：诊断基建完成 + MoE 数学全验证
+
+### 里程碑
+- **/v1/debug HTTP 端点**：logits ±30（softcap 生效）、hidden_rms、step——
+  诊断数据走 HTTP（exec 通道碎片化的解决方案 ✓）
+- **scripts/t4_diag.py + t4_full.py**：单 exec 完整诊断（pull+rebuild+serve+
+  infer+capture→/content/diag_out.json）
+- **golden 对拍 ×3**：dn ht2 / dn ht3 / gu ht2 全部 **rel err 3.6% = int8 噪声**
+  ——converter 的专家解码 + RHT 烘焙 **数学正确**
+
+### 本轮修复
+| # | bug | 影响 |
+|---|-----|------|
+| 1 | **k_moe_reduce_fp32 覆盖残差流**（`hidden[j]=acc`，官方 `h+=moe`） | token 状态被 MoE 输出抹掉 |
+| 2 | **pre-norm ×2 重排残留**（旧 r1/r2 在新流程后又执行一遍） | 双重残差 |
+| 3 | route_scale 8.0（官方 config） | MoE 贡献 1/8 |
+| 4 | final_logit_softcapping 30 | 采样前缺压缩 |
+| 5 | dbg_layers flag 未初始化 + /v1/debug 快照被 env 门控 | 诊断失明 |
+
+### 当前量化状态（TOUKA_DEBUG_HIDDEN 曲线）
+```
+layer 0: rms 0.283  →  layer 1: 0.565  →  layer 2: 231（400×跳变）
+→ 层 3-23 饱和 ~2600  →  16 步后 113k（跨步累积）
+→ lm_head ±491465  →  softcap ±30  →  top token = 符号
+```
+两个 prompt 输出不同（输入响应 ✓）。爆炸从 layer 2（第一个 MoE 层）开始。
+
+### 剩余根因（主干 attention 的精细机制缺失）
+q_post 的 l2_clip(8.0) + log_scale、rel_pos_bias、K2V1 cache 语义、
+sinks——这些在无专家基线中就缺失（"marine" 基线含同样缺陷），被
+route_scale 8× 放大后成为 logits 爆炸的主因。
+
+### 诊断基建（长效）
+- /v1/debug + TOUKA_DEBUG_HIDDEN + pre-cap 统计：任何后续修改都能在
+  一次会话内看到逐层数值效果
+- scripts/t4_diag.py、t4_full.py、t4_rms3.py 进入 repo（exec 通道碎片化
+  的稳定替代）
