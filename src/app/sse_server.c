@@ -493,6 +493,14 @@ int touka_sse_serve(const touka_sse_config_t *cfg) {
                 }
                 rc = (mn > 0) ? send_json(cfd, 200, mout)
                               : send_json(cfd, 200, "{\"tokens_generated\":0}");
+            } else if (strcmp(req.path, "/v1/debug") == 0) {
+                char mout[512];
+                size_t mn = 0;
+                if (cfg->on_debug != nullptr) {
+                    mn = cfg->on_debug(cfg->gen_ctx, mout, sizeof(mout));
+                }
+                rc = (mn > 0) ? send_json(cfd, 200, mout)
+                              : send_json(cfd, 200, "{}");
             } else if (strcmp(req.path, "/v1/chat/completions") == 0 &&
                        strcmp(req.method, "POST") == 0) {
                 rc = handle_chat(cfg, cfd, &req);

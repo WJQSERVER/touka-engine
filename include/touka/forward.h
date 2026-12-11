@@ -65,6 +65,18 @@ void touka_forward_print_stats(const touka_forward_t *fw);
 // Returns the backend's last error string (for diagnostics on step failure).
 const char *touka_forward_last_error(const touka_forward_t *fw);
 
+// ---- diagnostics (served via /v1/debug) -------------------------------------
+typedef struct {
+    float logits_min;
+    float logits_max;
+    float logits_absmax;
+    float hidden_rms;   // RMS of the residual stream after the layer stack
+    uint64_t step;      // decode step counter
+} touka_forward_debug_t;
+
+// Snapshot of the last forward_step's statistics.
+void touka_forward_get_debug(const touka_forward_t *fw, touka_forward_debug_t *out);
+
 // Mark the start of a prefill batch / reset prefill timers.
 void touka_forward_prefill_begin(touka_forward_t *fw);
 void touka_forward_prefill_end(touka_forward_t *fw, uint32_t tokens);

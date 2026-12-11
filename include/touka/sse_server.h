@@ -63,6 +63,7 @@ typedef struct {
     touka_token_fn next_token;
     touka_gen_done_fn on_generation_done; // optional, called at stream end
     touka_metrics_fn on_metrics;          // optional, serves /v1/metrics
+    touka_metrics_fn on_debug;            // optional, serves /v1/debug
 } touka_sse_config_t;
 
 // Blocking serve loop; returns when the socket cannot be bound or on

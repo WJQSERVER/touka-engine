@@ -95,6 +95,7 @@ struct touka_forward {
     touka_buf_t hidden_dev;
     // telemetry (llama.cpp-style)
     touka_forward_stats_t stats;
+    touka_forward_debug_t dbg;
     double eval_t0;
     double prefill_t0;
     double load_t0;
@@ -966,11 +967,19 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         (void)fw->ops->sync_stream(0);
         memcpy(hidden, pin, HIDDEN * sizeof(float));
         fw->ops->pinned_free(pin);
+        {
+            double ss = 0.0;
+            for (uint32_t i = 0; i < HIDDEN; i++) {
+                ss += (double)hidden[i] * hidden[i];
+            }
+            fw->dbg.hidden_rms = (float)sqrt(ss / HIDDEN);
+        }
     }
 
     // 3) lm_head projection: [vocab x 2304] packed int8 x hidden -> logits
     // (hidden is already on the device at fw->hidden_dev — no H2D needed)
     fw->stats.eval_tokens++;
+    fw->dbg.step++;
     if (fw->lm_head != nullptr) {
         touka_buf_t d_logits = fw->ops->buf_alloc(vocab * sizeof(float), 0);
         if (d_logits == nullptr) {

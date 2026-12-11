@@ -68,6 +68,22 @@ static size_t gen_on_metrics(void *ctx, char *out, size_t cap) {
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
+// /v1/debug body: last forward_step statistics (logits extrema + hidden RMS).
+static size_t gen_on_debug(void *ctx, char *out, size_t cap) {
+    gen_ctx_t *g = (gen_ctx_t *)ctx;
+    touka_forward_debug_t dbg;
+    memset(&dbg, 0, sizeof(dbg));
+    if (g->fw != nullptr) {
+        touka_forward_get_debug(g->fw, &dbg);
+    }
+    const int n = snprintf(out, cap,
+        "{\"logits_min\":%.4f,\"logits_max\":%.4f,"
+        "\"logits_absmax\":%.4f,\"hidden_rms\":%.4f,\"step\":%llu}",
+        dbg.logits_min, dbg.logits_max, dbg.logits_absmax, dbg.hidden_rms,
+        (unsigned long long)dbg.step);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
 static size_t real_next_token(void *ctx, char *out, size_t cap) {
     gen_ctx_t *g = (gen_ctx_t *)ctx;
     if (g->fw == nullptr || g->vocab == 0) {
@@ -162,6 +178,7 @@ int touka_cmd_serve(int argc, char **argv) {
             cfg.next_token = real_next_token;
             cfg.on_generation_done = gen_on_done;
             cfg.on_metrics = gen_on_metrics;
+            cfg.on_debug = gen_on_debug;
             TOUKA_LOGI("serve: real generator wired (repo=%s)", model_dir);
         } else {
             TOUKA_LOGW("serve: forward init failed, falling back to stub");
