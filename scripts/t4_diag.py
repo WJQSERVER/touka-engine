@@ -26,7 +26,7 @@ if pids:
 r = sh("cd /content/touka-engine && export TOUKA_MODEL_DIR=/content/touka-engine/converted "
        "TOUKA_PLUGIN=/content/touka-engine/build/libtouka_cuda.so && "
        "setsid nohup build/src/touka serve --port 18080 --model inkling2-mini "
-       "> /content/serve_diag.log 2>&1 < /dev/null & sleep 45")
+       "> /content/serve_diag.log 2>&1 < /dev/null & sleep 150")
 out["init"] = sh("grep -E 'forward_init|E]' /content/serve_diag.log | tail -2")
 out["infer"] = sh("curl -s -m 90 http://127.0.0.1:18080/v1/completions "
                   "-H 'Content-Type: application/json' "
