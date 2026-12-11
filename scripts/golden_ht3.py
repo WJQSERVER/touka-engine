@@ -8,6 +8,7 @@ if not os.path.isdir(f"{REPO}/ref/runtime_cuda"):
                     "https://github.com/ShinMegamiBoson/lookatmyquant", f"{REPO}/ref"],
                    check=True)
 sys.path.insert(0, f"{REPO}/ref")
+print("ref exists:", os.path.isdir(f"{REPO}/ref/runtime_cuda/inkling"), flush=True)
 from runtime_cuda.inkling.formats import decode_trellis, effective_weight
 
 dtmap = {"U32": np.uint32, "F16": np.float16, "F32": np.float32, "U8": np.uint8, "I8": np.int8}
