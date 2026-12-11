@@ -535,6 +535,7 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         memcpy(&fw->gate_mul, &sym, sizeof(fw->gate_mul));
     }
     fw->scratch_gate = fw->ops->buf_alloc(QDIM * sizeof(float), 0);
+    fw->dbg_layers = (getenv("TOUKA_DEBUG_HIDDEN") != nullptr);
 
     fw->stats.load_ms = (now_seconds_impl() - fw->load_t0) * 1e3;
     TOUKA_LOGI("forward: load time %.2f ms", fw->stats.load_ms);
