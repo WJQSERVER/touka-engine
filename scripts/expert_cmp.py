@@ -16,16 +16,18 @@ def payload_stats(path, label):
         data = f.read()
     n = len(data) // 7981120
     print(f"{label}: {n} payloads, file {len(data)//1048576} MiB")
-    # first payload stats
     pay = data[:7981120]
     I, H = 1152, 2304
-    gq = np.frombuffer(pay, dtype=np.int8, count=I*H, offset=64).astype(np.float32)
+    gq = struct.unpack("<%db" % (I*H), pay[64:64+I*H])
     h = struct.unpack("<10I", pay[:40])
-    ds = np.frombuffer(pay, dtype=np.float32, count=H, offset=h[9])
-    print(f"  gate int8: min={gq.min()} max={gq.max()} mean={gq.mean():.2f}")
-    print(f"  down scales: min={ds.min():.6f} max={ds.max():.6f} mean={ds.mean():.6f}")
-    # zero payload?
-    print(f"  gate all-zero: {np.all(gq == 0)}")
+    ds = struct.unpack("<%df" % H, pay[h[9]:h[9]+H*4])
+    gmin, gmax = min(gq), max(gq)
+    gmean = sum(gq) / len(gq)
+    dmin, dmax = min(ds), max(ds)
+    dmean = sum(ds) / len(ds)
+    print(f"  gate int8: min={gmin} max={gmax} mean={gmean:.2f}")
+    print(f"  down scales: min={dmin:.6f} max={dmax:.6f} mean={dmean:.6f}")
+    print(f"  gate all-zero: {gmin == 0 and gmax == 0}")
 
 payload_stats(f"{REPO}/converted/experts_layer_00.bin", "layer 0")
 payload_stats(f"{REPO}/converted/experts_layer_02.bin", "layer 2")
