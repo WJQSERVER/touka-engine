@@ -12,7 +12,7 @@ out["rebuild"] = sh("cd /content/touka-engine && export PATH=/tmp/llvm23/bin:$PA
 pids = sh("pgrep -f 'build/src/touka'")
 if pids:
     sh(f"kill {pids}; sleep 2")
-r = sh("cd /content/touka-engine && export TOUKA_MODEL_DIR=/content/touka-engine/converted "
+r = sh("cd /content/touka-engine && export TOUKA_MODEL_DIR=/content/touka-engine/converted TOUKA_DEBUG_HIDDEN=1 "
        "TOUKA_PLUGIN=/content/touka-engine/build/libtouka_cuda.so && "
        "setsid nohup build/src/touka serve --port 18080 --model inkling2-mini "
        "> /content/serve_diag.log 2>&1 < /dev/null & sleep 150")
