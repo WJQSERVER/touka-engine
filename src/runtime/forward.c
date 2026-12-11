@@ -1029,6 +1029,15 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
     return TOUKA_OK;
 }
 
+void touka_forward_get_debug(const touka_forward_t *fw, touka_forward_debug_t *out) {
+    if (out == nullptr) return;
+    if (fw == nullptr) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    *out = fw->dbg;
+}
+
 const char *touka_forward_last_error(const touka_forward_t *fw) {
     if (fw == nullptr || fw->ops == nullptr) {
         return "(no backend)";
