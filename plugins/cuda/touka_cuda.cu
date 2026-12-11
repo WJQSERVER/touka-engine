@@ -1417,7 +1417,9 @@ __global__ void k_moe_reduce_fp32(float *hidden, const float *scratch, const flo
         for (unsigned k = 0; k < top_k; ++k) {
             acc += wts[k] * scratch[static_cast<size_t>(k) * H + j];
         }
-        hidden[j] = acc;
+        // official: h = h + moe(norm(h)) — the reduced MoE output is ADDED to
+        // the residual stream. Overwriting discarded the whole token state.
+        hidden[j] += acc;
     }
 }
 
