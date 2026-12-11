@@ -994,6 +994,15 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         (void)fw->ops->sync_stream(0);
         memcpy(out_logits, pin, vocab * sizeof(float));
         fw->ops->pinned_free(pin);
+        if (fw->dbg_layers) {
+            float mx = -INFINITY, mn = INFINITY, amx = 0.0f;
+            for (size_t i = 0; i < vocab; i++) {
+                if (out_logits[i] > mx) mx = out_logits[i];
+                if (out_logits[i] < mn) mn = out_logits[i];
+                if (fabsf(out_logits[i]) > amx) amx = fabsf(out_logits[i]);
+            }
+            TOUKA_LOGI("pre-cap logits: min=%.3f max=%.3f absmax=%.3f", mn, mx, amx);
+        }
         // official final_logit_softcapping (config: 30.0) — applied before the
         // caller's softmax: logits = tanh(logits / 30) * 30
         {
