@@ -26,6 +26,9 @@ out["debug"] = sh("curl -s -m 10 http://127.0.0.1:18080/v1/debug")
 out["metrics"] = sh("curl -s -m 10 http://127.0.0.1:18080/v1/metrics")[:200]
 out["log"] = sh("tail -4 /content/serve_diag.log")
 out["dbg_hidden"] = sh("grep -a 'dbg-hidden' /content/serve_diag.log | head -52")
+out["dbg_flag_env"] = sh("cat /proc/$(pgrep -f 'build/src/touka' | head -1)/environ 2>/dev/null | tr '\\0' '\\n' | grep DEBUG")
+out["dbg_count"] = sh("grep -ac 'dbg-hidden' /content/serve_diag.log")
+out["strings"] = sh("strings /content/touka-engine/build/src/touka | grep -c 'dbg-hidden'")
 with open("/content/diag_out.json", "w") as f:
     json.dump(out, f, indent=1)
 print(json.dumps(out, indent=1)[:1500])
