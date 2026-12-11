@@ -95,6 +95,7 @@ struct touka_forward {
     touka_buf_t hidden_dev;
     // telemetry (llama.cpp-style)
     touka_forward_stats_t stats;
+    bool dbg_layers;                  // TOUKA_DEBUG_HIDDEN: per-layer RMS log
     touka_forward_debug_t dbg;
     double eval_t0;
     double prefill_t0;
@@ -568,6 +569,33 @@ void touka_forward_free(touka_forward_t *fw) {
 // Device-resident layer execution: d_hidden carries the token state in GPU
 // memory across ALL layers (zero H2D/D2H per layer — the old version did 48
 // uploads + 48 downloads per token, ~55 ms of sync latency on Colab's 2 vCPUs).
+// TOUKA_DEBUG_HIDDEN: log the residual-stream RMS after every layer — finds
+// the first NaN-producing layer in one run.
+static void debug_layer_hidden(touka_forward_t *fw, uint32_t layer) {
+    if (!fw->dbg_layers) return;
+    void *pin = fw->ops->pinned_alloc(HIDDEN * sizeof(float));
+    if (pin == nullptr) return;
+    (void)fw->ops->d2h_async(pin, fw->hidden_dev, 0, HIDDEN * sizeof(float), 0);
+    (void)fw->ops->sync_stream(0);
+    double ss = 0.0;
+    float mx = 0.0f;
+    int nan = 0;
+    const float *hv = (const float *)pin;
+    for (uint32_t i = 0; i < HIDDEN; i++) {
+        const float v = hv[i];
+        if (v != v) { nan = 1; break; }
+        ss += (double)v * v;
+        if (fabsf(v) > mx) mx = fabsf(v);
+    }
+    fw->ops->pinned_free(pin);
+    if (nan) {
+        TOUKA_LOGE("dbg-hidden: layer %u NaN", layer);
+    } else {
+        TOUKA_LOGI("dbg-hidden: layer %u rms=%.4f absmax=%.4f", layer,
+                   sqrt(ss / HIDDEN), mx);
+    }
+}
+
 // Scratch buffers (d_norm/q/k/v/o/moe) live in fw and are reused every layer.
 static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
                                     touka_buf_t d_hidden) {
@@ -835,43 +863,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         }
     }
 
-
-    if (fw->residual_add != nullptr) {
-        if (L->o != nullptr) {
-            const touka_status_t r1 = fw->residual_add(
-                (float *)buf_payload_of_dev(fw, d_hidden),
-                (const float *)buf_payload_of_dev(fw, d_o), HIDDEN);
-            if (r1 != TOUKA_OK) {
-                return r1;
-            }
-        }
-        const touka_status_t r2 = fw->residual_add(
-            (float *)buf_payload_of_dev(fw, d_hidden),
-            (const float *)buf_payload_of_dev(fw, d_norm), HIDDEN);
-        if (r2 != TOUKA_OK) {
-            return r2;
-        }
-    } else {
-        void *pin = ops->pinned_alloc(hbytes);
-        if (pin == nullptr) {
-            return TOUKA_ERR_NOMEM;
-        }
-        (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
-        (void)ops->sync_stream(0);
-        float *acc = (float *)malloc(hbytes);
-        memcpy(acc, pin, hbytes);
-        (void)ops->d2h_async(pin, d_o, 0, hbytes, 0);
-        (void)ops->sync_stream(0);
-        for (uint32_t i = 0; i < HIDDEN; i++) acc[i] += ((float *)pin)[i];
-        (void)ops->d2h_async(pin, d_norm, 0, hbytes, 0);
-        (void)ops->sync_stream(0);
-        for (uint32_t i = 0; i < HIDDEN; i++) acc[i] += ((float *)pin)[i];
-        memcpy(pin, acc, hbytes);
-        (void)ops->h2d_async(d_hidden, 0, pin, hbytes, 0);
-        (void)ops->sync_stream(0);
-        ops->pinned_free(pin);
-        free(acc);
-    }
+    debug_layer_hidden(fw, layer);
 
     // NOTE: no swap — d_hidden carries the full residual state (original +
     // o_proj + norm/moe); the next layer's rmsnorm reads d_hidden and writes
