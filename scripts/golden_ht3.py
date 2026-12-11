@@ -1,7 +1,12 @@
 import json, struct, sys
 import numpy as np
 
+import os, subprocess
 REPO = "/content/touka-engine"
+if not os.path.isdir(f"{REPO}/ref/runtime_cuda"):
+    subprocess.run(["git", "clone", "--depth", "1",
+                    "https://github.com/ShinMegamiBoson/lookatmyquant", f"{REPO}/ref"],
+                   check=True)
 sys.path.insert(0, f"{REPO}/ref")
 from runtime_cuda.inkling.formats import decode_trellis, effective_weight
 
