@@ -196,3 +196,14 @@ o_proj / down_proj: Qᵀ @ W @ R + **runtime pre-hook x ↦ x@R**
 3. rel_pos_bias（rel_state/rel_post：rel_scale/proj/sink_w + log_scale）
 4. sconv4/dyn_conv4（线性层 K/V 的因果卷积）——线性 attention 前处理
 5. nvfp4 专家 + per-layer cold.bin 分页
+
+## 2026-12-12（续）：runtime 块 Hadamard hook 全链落地（代码完成）
+
+- plugin：`k_block_hadamard_sm`（共享内存 signed FWHT，per-block）+
+  `k_moe_act_gauge`（MoE act 的 per-row gauge）+
+  `touka_tensor_block_hadamard_dev` / `touka_tensor_moe_dn_gauge_dev` 导出
+- forward：`converted/layer_hadamard_signs.bin` 加载（header JSON + signs），
+  o 侧 hook（d_attn ← d_attn·R before o gemv）+ dn 侧注册（fused 前设置
+  per-layer signs 指针，gateup/down 之间应用）
+- 待验证：VM 上跑 gen_hadamard_signs.py（生成 signs 文件）→ t4_full 部署 →
+  /v1/debug 的 hidden_rms 曲线（预期从 630 回落至正常量级）
