@@ -1886,6 +1886,47 @@ touka_status_t cuda_unsupported_op(const char *name) {
     return TOUKA_ERR_UNSUPPORTED;
 }
 
+__global__ void k_moe_act_gauge(float *act, const float *signs, unsigned rows,
+                                unsigned I, unsigned block) {
+    const unsigned blocks_per_row = I / block;
+    const unsigned row = blockIdx.y / blocks_per_row;
+    const unsigned blk = blockIdx.y % blocks_per_row;
+    const unsigned t = threadIdx.x;
+    if (row >= rows || t >= block) return;
+    const unsigned b0 = row * I + blk * block;
+    extern __shared__ float sm[];
+    sm[t] = act[b0 + t] * signs[blk * block + t];
+    __syncthreads();
+    for (unsigned h = 1u; h < block; h <<= 1u) {
+        const unsigned pair = t ^ h;
+        if (pair > t) {
+            const float a = sm[t];
+            const float b = sm[pair];
+            sm[t] = a + b;
+            sm[pair] = a - b;
+        }
+        __syncthreads();
+    }
+    act[b0 + t] = sm[t];
+}
+
+// registered dn gauge (device signs pointer + geometry); set per layer before
+// the fused MoE call.
+static float *g_gauge_dn_signs = nullptr;
+static unsigned g_gauge_dim = 0;
+static unsigned g_gauge_block = 0;
+
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_moe_dn_gauge_dev(
+    const float *signs_dev, uint32_t dim, uint32_t block) {
+    if (signs_dev == nullptr || dim == 0 || block == 0 || dim % block != 0) {
+        return -1;
+    }
+    g_gauge_dn_signs = const_cast<float *>(signs_dev);
+    g_gauge_dim = dim;
+    g_gauge_block = block;
+    return 0;
+}
+
 touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_logits,
                                       const touka_buf_t *expert_ptrs, const uint32_t *active_ids,
                                       uint32_t top_k, uint32_t hidden_size,
@@ -2003,6 +2044,17 @@ touka_status_t cuda_trellis_moe_fused(touka_buf_t hidden, touka_buf_t router_log
         if (all_i8) {
             k_moe_gateup_i8<<<grid, warps_per_block * 32u, 0, g_streams[stream_id]>>>(
                 d_hidden, g_moe_ptrs_dev, g_moe_act, hidden_size, intermediate_size);
+            // dn-side runtime gauge (rotate_at_runtime down_in): act ↦ act·R
+            if (g_gauge_dn_signs != nullptr && g_gauge_dim == intermediate_size &&
+                g_gauge_block > 0 && intermediate_size % g_gauge_block == 0) {
+                const unsigned bpr = intermediate_size / g_gauge_block;
+                const unsigned threads = g_gauge_block;
+                const size_t smem = g_gauge_block * sizeof(float);
+                k_moe_act_gauge<<<dim3(1, top_k * bpr), threads, smem,
+                                   g_streams[stream_id]>>>(
+                    g_moe_act, g_gauge_dn_signs, top_k, intermediate_size,
+                    g_gauge_block);
+            }
             k_moe_down_i8<<<dim3(gxd, top_k), warps_per_block * 32u, 0, g_streams[stream_id]>>>(
                 g_moe_act, g_moe_ptrs_dev, g_moe_scratch, top_k, hidden_size,
                 intermediate_size);
@@ -2702,6 +2754,8 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_block_hadamard_dev(
     return (int)cudaGetLastError();
 }
 
+// dn-side gauge: act [rows x I] gets the per-layer block-Hadamard rotation
+// (rows = top_k; every row uses the same layer-specific signs).
 // gated attention: dAttn *= sigmoid(dGate) (model.py gate_mul)
 __global__ void k_gate_sigmoid_mul(float *dAttn, const float *dGate, uint32_t n) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;

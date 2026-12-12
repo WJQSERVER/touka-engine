@@ -100,6 +100,7 @@ struct touka_forward {
     float *had_signs_host;            // host copy for per-layer offsets
     uint32_t had_o_dim, had_dn_dim, had_block;
     int (*block_hadamard)(float *, const float *, uint32_t, uint32_t); // plugin-private
+    int (*moe_dn_gauge)(const float *, uint32_t, uint32_t);            // plugin-private
     touka_forward_debug_t dbg;
     double eval_t0;
     double prefill_t0;
@@ -538,6 +539,9 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     if (touka_backend_symbol("touka_tensor_gate_mul_dev", &sym) == TOUKA_OK) {
         memcpy(&fw->gate_mul, &sym, sizeof(fw->gate_mul));
     }
+    if (touka_backend_symbol("touka_tensor_moe_dn_gauge_dev", &sym) == TOUKA_OK) {
+        memcpy(&fw->moe_dn_gauge, &sym, sizeof(fw->moe_dn_gauge));
+    }
     fw->scratch_gate = fw->ops->buf_alloc(QDIM * sizeof(float), 0);
     fw->dbg_layers = (getenv("TOUKA_DEBUG_HIDDEN") != nullptr);
 
@@ -919,6 +923,14 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         touka_buf_t selected[MAX_EXPERTS];
         for (uint32_t k = 0; k < L->top_k && k < MAX_EXPERTS; k++) {
             selected[k] = L->moe_bufs[L->ids[k]];
+        }
+        // dn-side runtime gauge for this layer (signs offset per layer)
+        if (fw->moe_dn_gauge != nullptr && fw->had_signs_dev != nullptr) {
+            const unsigned b0 = layer * (fw->had_o_dim + fw->had_dn_dim);
+            (void)fw->moe_dn_gauge(
+                (const float *)buf_payload_of_dev(fw, fw->had_signs_dev) + b0 +
+                    fw->had_o_dim,
+                fw->had_dn_dim, 512u);
         }
         st = ops->trellis_moe_fused(d_norm, fw->scratch_rlogits,
                                     selected, L->ids, L->top_k,
