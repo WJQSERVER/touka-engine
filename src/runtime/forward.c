@@ -1189,20 +1189,6 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         return TOUKA_ERR_INVALID_ARG;
     }
     fw->eval_t0 = now_seconds_impl();
-    // 0) final block attention: final = rms(block_attn_res(final_q, blocks, h))
-    //    (model.py: the logits path attends over the block states; the final
-    //    norm weight was folded into lm_head by the quantizer → identity)
-    if (fw->final_q != nullptr && fw->n_blocks > 0) {
-        const float *states[8];
-        int ns = 0;
-        for (int b = 0; b < fw->n_blocks && ns < 7; b++) {
-            states[ns++] = fw->block_states_host[b];
-        }
-        states[ns++] = hidden;
-        float tmp[HIDDEN];
-        block_attn_res1(fw->final_q, states, ns, nullptr, tmp);
-        memcpy(hidden, tmp, HIDDEN * sizeof(float));
-    }
     // 1) embed: int8 row lookup + per-row fp32 scale. The official
     // embed_int8.bin layout is fully determined by split.json:
     //   rows=200058, dim=2304, codes at [0, rows*dim), fp32 scales at
@@ -1288,6 +1274,19 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         (void)fw->ops->sync_stream(0);
         memcpy(hidden, pin, HIDDEN * sizeof(float));
         fw->ops->pinned_free(pin);
+        // official: final = rms(block_attn_res(final_input.query, blocks, h))
+        // (the final norm weight was folded into lm_head → identity norm)
+        if (fw->final_q != nullptr && fw->n_blocks > 0) {
+            const float *states[8];
+            int ns = 0;
+            for (int b = 0; b < fw->n_blocks && ns < 7; b++) {
+                states[ns++] = fw->block_states_host[b];
+            }
+            states[ns++] = hidden;
+            float tmp[HIDDEN];
+            block_attn_res1(fw->final_q, states, ns, nullptr, tmp);
+            memcpy(hidden, tmp, HIDDEN * sizeof(float));
+        }
         {
             double ss = 0.0;
             for (uint32_t i = 0; i < HIDDEN; i++) {
