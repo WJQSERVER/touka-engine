@@ -96,6 +96,10 @@ struct touka_forward {
     // telemetry (llama.cpp-style)
     touka_forward_stats_t stats;
     bool dbg_layers;                  // TOUKA_DEBUG_HIDDEN: per-layer RMS log
+    touka_buf_t had_signs_dev;        // [24*(o_dim+dn_dim)] fp32 layer-major
+    float *had_signs_host;            // host copy for per-layer offsets
+    uint32_t had_o_dim, had_dn_dim, had_block;
+    int (*block_hadamard)(float *, const float *, uint32_t, uint32_t); // plugin-private
     touka_forward_debug_t dbg;
     double eval_t0;
     double prefill_t0;
@@ -537,6 +541,53 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
     fw->scratch_gate = fw->ops->buf_alloc(QDIM * sizeof(float), 0);
     fw->dbg_layers = (getenv("TOUKA_DEBUG_HIDDEN") != nullptr);
 
+    // ---- block-Hadamard hook signs (quantize.py rotate_at_runtime) ----
+    {
+        char hs_path[512];
+        snprintf(hs_path, sizeof(hs_path), "%s/layer_hadamard_signs.bin", cfg->repo_dir);
+        FILE *hf = fopen(hs_path, "rb");
+        if (hf == nullptr) {
+            TOUKA_LOGW("forward: no layer_hadamard_signs.bin — o_proj/down_proj "
+                       "run in the wrong gauge (outputs will be corrupted)");
+        } else {
+            char hdr_line[256] = {0};
+            if (fgets(hdr_line, sizeof(hdr_line), hf) != nullptr) {
+                int n_layers = 0, o_dim = 0, dn_dim = 0;
+                if (sscanf(hdr_line, "{\"layers\": %d, \"o_dim\": %d, "
+                                          "\"dn_dim\": %d",
+                           &n_layers, &o_dim, &dn_dim) == 3 &&
+                    n_layers > 0 && (uint32_t)n_layers <= MAX_LAYERS && o_dim > 0 &&
+                    dn_dim > 0) {
+                    const size_t per_layer = ((size_t)o_dim + (size_t)dn_dim) * 4u;
+                    const size_t total = (size_t)n_layers * per_layer;
+                    float *host = (float *)malloc(total);
+                    if (host != nullptr &&
+                        fread(host, 1, total, hf) == total) {
+                        fw->had_signs_host = host;
+                        fw->had_o_dim = (uint32_t)o_dim;
+                        fw->had_dn_dim = (uint32_t)dn_dim;
+                        fw->had_signs_dev = ops->buf_alloc(total, 0);
+                        if (fw->had_signs_dev != nullptr) {
+                            (void)ops->h2d_async(fw->had_signs_dev, 0, host, total, 0);
+                            (void)ops->sync_stream(0);
+                        }
+                    } else {
+                        free(host);
+                    }
+                }
+            }
+            fclose(hf);
+            if (fw->had_signs_dev != nullptr) {
+                void *sym2 = nullptr;
+                if (touka_backend_symbol("touka_tensor_block_hadamard_dev", &sym2) == TOUKA_OK) {
+                    memcpy(&fw->block_hadamard, &sym2, sizeof(fw->block_hadamard));
+                }
+                TOUKA_LOGI("forward: block-Hadamard signs loaded (o=%u dn=%u)",
+                           fw->had_o_dim, fw->had_dn_dim);
+            }
+        }
+    }
+
     fw->stats.load_ms = (now_seconds_impl() - fw->load_t0) * 1e3;
     TOUKA_LOGI("forward: load time %.2f ms", fw->stats.load_ms);
 
@@ -726,6 +777,19 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
             if (gmul != TOUKA_OK) {
                 return gmul;
             }
+        }
+    }
+
+    // 3c) o_proj runtime gauge: d_attn ← d_attn·R (block Hadamard, per layer)
+    if (L->o != nullptr && fw->block_hadamard != nullptr &&
+        fw->had_signs_dev != nullptr) {
+        const unsigned b0 = layer * (fw->had_o_dim + fw->had_dn_dim);
+        const touka_status_t hst = fw->block_hadamard(
+            (float *)buf_payload_of_dev(fw, fw->scratch_attn),
+            (const float *)buf_payload_of_dev(fw, fw->had_signs_dev) + b0,
+            fw->had_o_dim, 256u);
+        if (hst != 0) {
+            return TOUKA_ERR_RANGE;
         }
     }
 

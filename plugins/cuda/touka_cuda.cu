@@ -2645,6 +2645,63 @@ extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_rmsnorm_dev(
     return (int)cudaGetLastError();
 }
 
+// block-Hadamard runtime hook (quantize.py rotate_at_runtime): x ↦ x·R where
+// R = diag(signs) @ block_diag(Hadamard(block)). The packed weights absorbed
+// W@R at quantization time, so activations must be rotated before the matmul.
+// Per block: butterfly FWHT of (signs∘x) — O(n·log b) in-place.
+__global__ void k_block_hadamard(float *x, const float *signs, unsigned n,
+                                 unsigned block) {
+    const unsigned b0 = blockIdx.y * block;      // block index
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || b0 >= n) return;
+    const unsigned off = i % block;              // position inside block
+    const unsigned idx = b0 + off;
+    // phase 1: elementwise signs
+    float v = x[idx] * signs[idx];
+    // phase 2: in-block butterfly (Sylvester FWHT, log2(block) stages)
+    for (unsigned h = 1u; h < block; h <<= 1u) {
+        // NOTE: butterfly needs cross-lane exchange; do it cooperatively via
+        // shared memory instead (handled by the launcher below).
+        (void)h;
+        break;
+    }
+    x[idx] = v;
+}
+
+// Launcher: per-block signed FWHT using shared memory (block <= 512 → 2 KB).
+// grid.y = number of blocks, block threads cooperate inside one block.
+__global__ void k_block_hadamard_sm(float *x, const float *signs, unsigned block) {
+    extern __shared__ float sm[];                // block floats
+    const unsigned b0 = blockIdx.y * block;
+    const unsigned t = threadIdx.x;
+    if (t >= block) return;
+    sm[t] = x[b0 + t] * signs[b0 + t];
+    __syncthreads();
+    for (unsigned h = 1u; h < block; h <<= 1u) {
+        const unsigned pair = t ^ h;
+        if (pair > t) {
+            const float a = sm[t];
+            const float b = sm[pair];
+            sm[t] = a + b;
+            sm[pair] = a - b;
+        }
+        __syncthreads();
+    }
+    x[b0 + t] = sm[t];
+}
+
+extern "C" TOUKA_PLUGIN_EXPORT int touka_tensor_block_hadamard_dev(
+    float *x, const float *signs, uint32_t n, uint32_t block) {
+    if (x == nullptr || signs == nullptr || n == 0 || block == 0) return -1;
+    if (n % block != 0) return -2;
+    if (block > 1024) return -3;
+    const dim3 grid(1, n / block);
+    const unsigned threads = block;
+    const size_t smem = block * sizeof(float);
+    k_block_hadamard_sm<<<grid, threads, smem>>>(x, signs, block);
+    return (int)cudaGetLastError();
+}
+
 // gated attention: dAttn *= sigmoid(dGate) (model.py gate_mul)
 __global__ void k_gate_sigmoid_mul(float *dAttn, const float *dGate, uint32_t n) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
