@@ -207,3 +207,26 @@ o_proj / down_proj: Qᵀ @ W @ R + **runtime pre-hook x ↦ x@R**
   per-layer signs 指针，gateup/down 之间应用）
 - 待验证：VM 上跑 gen_hadamard_signs.py（生成 signs 文件）→ t4_full 部署 →
   /v1/debug 的 hidden_rms 曲线（预期从 630 回落至正常量级）
+
+## 2026-12-12（续 2）：官方信息流核心——block_states attention（未实现的最大缺口）
+
+model.py `__call__` 的 q/k/v 输入并非简单 RMSNorm(h)：
+```
+q_in/k_in/v_in = norm(block_attn_res_fused(attn_in_q, block_states + [h]))
+block_attn_res: RMSNorm(stack(block_states + [h])) → softmax(stack @ q.T/√H)
+                → 加权求和  —— "Attention over the stacked block states"
+（n_layers_per_attn_res_block = 6 —— 每 6 层一个状态块）
+```
+- `attention_input.query` 是学习的查询张量（层文件外，待定位）
+- loop passes 时再叠加 message gates（本模型权重未含 → 退化路径 ✓）
+- **未实现 = q/k/v 输入缺整个跨块信息通道** → 每层信息流与官方不同
+  （这解释了"多语言词汇"的半随机状态：token 信息在但块间通信缺失）
+
+### 下轮头号目标（按官方依赖序）
+1. **block_states 维护**：每 6 层存残差快照（[6][H]）
+2. **block_attn_res**：stack → RMSNorm → dot-attention → 加权和（纯 CPU/GPU 小算子）
+3. **attention_input.query** 张量定位（luts/routers 之外的文件待 dump）
+4. per-path norm 权重（q/k/v_in_ln——full 层三个不同 norm）
+5. rel_state + sinks + K2V1 + log_scale（full 层）
+6. sconv4（sliding 层 K/V 卷积）
+7. route_scale 8 已修 ✓；softcap 30 已修 ✓；reduce 累加已修 ✓
