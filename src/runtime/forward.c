@@ -44,6 +44,7 @@ typedef struct {
 typedef struct {
     touka_buf_t q, k, v, o;      // attention projections (packed int8)
     touka_buf_t o_gate;          // attention output gate (QDIM, packed int8)
+    touka_buf_t ln1_w, ln2_w;    // input/post layernorm weights (fp32)
     touka_buf_t moe_ptrs_dev;    // device array of expert payload pointers
     touka_buf_t moe_bufs[MAX_EXPERTS]; // one packed payload per expert id
                                        // (kept: real weights; cold/unconverted:
@@ -307,6 +308,16 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
                            "repo has %zu tensors)", stem, 3u,
                            touka_repo_tensor_count(repo));
             }
+        }
+        // per-layer layernorm weights (steering.safetensors, fp32)
+        {
+            char ln1_name[128], ln2_name[128];
+            snprintf(ln1_name, sizeof(ln1_name),
+                     "model.layers.%u.input_layernorm.weight", l);
+            snprintf(ln2_name, sizeof(ln2_name),
+                     "model.layers.%u.post_attention_layernorm.weight", l);
+            L->ln1_w = load_tensor(fw->ops, repo, ln1_name);
+            L->ln2_w = load_tensor(fw->ops, repo, ln2_name);
         }
     }
     TOUKA_LOGI("forward: %u attention projection tensors loaded (%u layers x 4)",
@@ -664,11 +675,14 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     touka_buf_t d_v = fw->scratch_v;
     touka_buf_t d_o = fw->scratch_o;
 
-    // 1) RMSNorm on device
+    // 1) RMSNorm on device (with the layer's input-layernorm weight)
     if (fw->rmsnorm != nullptr) {
         const touka_status_t rst = fw->rmsnorm((float *)buf_payload_of_dev(fw, d_norm),
                                                (const float *)buf_payload_of_dev(fw, d_hidden),
-                                               nullptr, HIDDEN);
+                                               (L->ln1_w != nullptr
+                                                    ? (const float *)buf_payload_of_dev(fw, L->ln1_w)
+                                                    : nullptr),
+                                               HIDDEN);
         if (rst != TOUKA_OK) {
             return rst;
         }
@@ -679,7 +693,11 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         }
         (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
         (void)ops->sync_stream(0);
-        vec_rmsnorm((const float *)pin, (float *)pin, nullptr, HIDDEN);
+        vec_rmsnorm((const float *)pin, (float *)pin,
+                    (L->ln1_w != nullptr
+                         ? (const float *)buf_payload_of_dev(fw, L->ln1_w)
+                         : nullptr),
+                    HIDDEN);
         (void)ops->h2d_async(d_norm, 0, pin, hbytes, 0);
         ops->pinned_free(pin);
     }
@@ -831,7 +849,11 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     if (fw->rmsnorm != nullptr) {
         const touka_status_t rst = fw->rmsnorm(
             (float *)buf_payload_of_dev(fw, d_norm),
-            (const float *)buf_payload_of_dev(fw, d_hidden), nullptr, HIDDEN);
+            (const float *)buf_payload_of_dev(fw, d_hidden),
+            (L->ln2_w != nullptr
+                 ? (const float *)buf_payload_of_dev(fw, L->ln2_w)
+                 : nullptr),
+            HIDDEN);
         if (rst != TOUKA_OK) {
             return rst;
         }
@@ -842,7 +864,11 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         }
         (void)ops->d2h_async(pin, d_hidden, 0, hbytes, 0);
         (void)ops->sync_stream(0);
-        vec_rmsnorm((const float *)pin, (float *)pin, nullptr, HIDDEN);
+        vec_rmsnorm((const float *)pin, (float *)pin,
+                    (L->ln2_w != nullptr
+                         ? (const float *)buf_payload_of_dev(fw, L->ln2_w)
+                         : nullptr),
+                    HIDDEN);
         (void)ops->h2d_async(d_norm, 0, pin, hbytes, 0);
         ops->pinned_free(pin);
     }
