@@ -98,7 +98,7 @@ struct touka_forward {
     touka_forward_stats_t stats;
     bool dbg_layers;                  // TOUKA_DEBUG_HIDDEN: per-layer RMS log
     // ---- official block-state attention (model.py visit loop) ----
-    float blocks[4][HIDDEN];          // residual snapshots at block boundaries
+    float block_states_host[4][HIDDEN]; // residual snapshots at block boundaries
     int n_blocks;
     float block_residual[HIDDEN];     // h snapshot at the last boundary
     float *attn_in_q;                 // steering [4, H] fp32 (per-layer query rows)
@@ -612,6 +612,54 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
         }
     }
 
+    // ---- steering queries (attention_input/mlp_input/final_input .query) ----
+    {
+        char qpath[512];
+        snprintf(qpath, sizeof(qpath), "%s/norms_fp32.safetensors", cfg->repo_dir);
+        FILE *qf = fopen(qpath, "rb");
+        if (qf != nullptr) {
+            uint64_t hlen = 0;
+            if (fread(&hlen, 8, 1, qf) == 1 && hlen > 0 && hlen < (1u << 24)) {
+                char *qhdr = (char *)malloc(hlen + 1);
+                if (qhdr != nullptr && fread(qhdr, 1, hlen, qf) == hlen) {
+                    qhdr[hlen] = 0;
+                    float **dsts[3] = {&fw->attn_in_q, &fw->mlp_in_q, &fw->final_q};
+                    const char *names[3] = {"attention_input.query",
+                                            "mlp_input.query",
+                                            "model.final_input.query"};
+                    for (int qi = 0; qi < 3; qi++) {
+                        char pat[160];
+                        snprintf(pat, sizeof(pat), "\"%s\"", names[qi]);
+                        const char *ent = strstr(qhdr, pat);
+                        if (ent == nullptr) continue;
+                        const char *doff = strstr(ent, "\"data_offsets\"");
+                        if (doff == nullptr) continue;
+                        const char *brk = strchr(doff, '[');
+                        if (brk == nullptr) continue;
+                        const uint64_t a = strtoull(brk + 1, nullptr, 10);
+                        const char *cm = strchr(brk, ',');
+                        if (cm == nullptr) continue;
+                        const uint64_t b = strtoull(cm + 1, nullptr, 10);
+                        if (b <= a) continue;
+                        float *qhost = (float *)malloc((size_t)(b - a));
+                        if (qhost == nullptr) continue;
+                        fseek(qf, (long)(hlen + 8 + a), SEEK_SET);
+                        if (fread(qhost, 1, (size_t)(b - a), qf) == (size_t)(b - a)) {
+                            *dsts[qi] = qhost;
+                        } else {
+                            free(qhost);
+                        }
+                    }
+                }
+                free(qhdr);
+            }
+            fclose(qf);
+            if (fw->attn_in_q != nullptr) {
+                TOUKA_LOGI("forward: steering queries loaded (attn/mlp/final)");
+            }
+        }
+    }
+
     fw->stats.load_ms = (now_seconds_impl() - fw->load_t0) * 1e3;
     TOUKA_LOGI("forward: load time %.2f ms", fw->stats.load_ms);
 
@@ -645,6 +693,60 @@ void touka_forward_free(touka_forward_t *fw) {
 // Device-resident layer execution: d_hidden carries the token state in GPU
 // memory across ALL layers (zero H2D/D2H per layer — the old version did 48
 // uploads + 48 downloads per token, ~55 ms of sync latency on Colab's 2 vCPUs).
+// ---- official block-state attention (model.py block_attn_res, T=1) ----------
+// st[s] = rmsnorm(states[s]) (weightless); w[s] = softmax(dot(st[s], q)/sqrt(H));
+// out = sum w[s]*st[s], then RMSNorm(out, ln_w). ln_w may be null.
+static void block_attn_res1(const float *query, const float **states, int ns,
+                            const float *ln_w, float *out) {
+    float st[7][HIDDEN];
+    float w[8];
+    double wsum = 0.0;
+    for (int s = 0; s < ns; s++) {
+        double ss = 0.0;
+        for (uint32_t i = 0; i < HIDDEN; i++) {
+            ss += (double)states[s][i] * states[s][i];
+        }
+        const float inv = (float)(1.0 / sqrt(ss / HIDDEN + 1e-6));
+        double dot = 0.0;
+        for (uint32_t i = 0; i < HIDDEN; i++) {
+            st[s][i] = states[s][i] * inv;
+            dot += (double)st[s][i] * query[i];
+        }
+        w[s] = (float)(dot / sqrt((double)HIDDEN));
+        wsum += 0.0;
+    }
+    // softmax over the dot scores
+    float lmax = -INFINITY;
+    for (int s = 0; s < ns; s++) {
+        if (w[s] > lmax) lmax = w[s];
+    }
+    float esum = 0.0f;
+    for (int s = 0; s < ns; s++) {
+        w[s] = expf(w[s] - lmax);
+        esum += w[s];
+    }
+    const float inv_es = 1.0f / esum;
+    for (uint32_t i = 0; i < HIDDEN; i++) {
+        float acc = 0.0f;
+        for (int s = 0; s < ns; s++) {
+            acc += w[s] * inv_es * st[s][i];
+        }
+        out[i] = acc;
+    }
+    (void)wsum;
+    // output RMSNorm (NORM_OUT): out = rmsnorm(out) * ln_w
+    if (ln_w != nullptr) {
+        double ss = 0.0;
+        for (uint32_t i = 0; i < HIDDEN; i++) {
+            ss += (double)out[i] * out[i];
+        }
+        const float inv = (float)(1.0 / sqrt(ss / HIDDEN + 1e-6));
+        for (uint32_t i = 0; i < HIDDEN; i++) {
+            out[i] = out[i] * inv * ln_w[i];
+        }
+    }
+}
+
 // TOUKA_DEBUG_HIDDEN: log the residual-stream RMS after every layer — finds
 // the first NaN-producing layer in one run.
 static void debug_layer_hidden(touka_forward_t *fw, uint32_t layer) {
@@ -674,7 +776,8 @@ static void debug_layer_hidden(touka_forward_t *fw, uint32_t layer) {
 
 // Scratch buffers (d_norm/q/k/v/o/moe) live in fw and are reused every layer.
 static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
-                                    touka_buf_t d_hidden) {
+                                    touka_buf_t d_hidden,
+                                    const float *blocks, int n_blocks) {
     const touka_tensor_ops_t *ops = fw->ops;
     layer_weights_t *L = &fw->layers[layer];
     const size_t hbytes = HIDDEN * sizeof(float);
@@ -711,16 +814,66 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         ops->pinned_free(pin);
     }
 
-    // 2) q/k/v projections (packed int8 GEMV, post-norm input)
+    // 1b) official q/k/v input: block-state attention over (blocks + [norm(h)])
+    //     q_in/k_in/v_in = block_attn_res(attn_in_q[row], blocks + [norm],
+    //     output norm) — staged into scratch_qin/kin/vin on device.
+    {
+        static float norm_host[HIDDEN];
+        void *pin = ops->pinned_alloc(hbytes);
+        if (pin != nullptr) {
+            (void)ops->d2h_async(pin, d_norm, 0, hbytes, 0);
+            (void)ops->sync_stream(0);
+            memcpy(norm_host, pin, hbytes);
+            ops->pinned_free(pin);
+        }
+        if (fw->attn_in_q != nullptr) {
+            const float *states[8];
+            int ns = 0;
+            for (int b = 0; b < n_blocks && ns < 7; b++) {
+                states[ns++] = blocks + (size_t)b * HIDDEN;
+            }
+            states[ns++] = norm_host;
+            touka_buf_t *outs[3] = {&fw->scratch_qin, &fw->scratch_kin,
+                                    &fw->scratch_vin};
+            const float *rows[3] = {
+                fw->attn_in_q + (size_t)0 * HIDDEN,
+                fw->attn_in_q + (size_t)1 * HIDDEN,
+                fw->attn_in_q + (size_t)2 * HIDDEN,
+            };
+            const float *lw = (L->ln1_w != nullptr)
+                                  ? (const float *)buf_payload_of_dev(fw, L->ln1_w)
+                                  : nullptr;
+            void *pin2 = ops->pinned_alloc(hbytes);
+            for (int path = 0; path < 3; path++) {
+                float tmp[HIDDEN];
+                block_attn_res1(rows[path], states, ns, lw, tmp);
+                if (pin2 != nullptr && *outs[path] != nullptr) {
+                    memcpy(pin2, tmp, hbytes);
+                    (void)ops->h2d_async(*outs[path], 0, pin2, hbytes, 0);
+                }
+            }
+            (void)ops->sync_stream(0);
+            if (pin2 != nullptr) ops->pinned_free(pin2);
+        }
+    }
+
+    // 2) q/k/v projections (packed int8 GEMV, post-norm input) — the gemv
+    //    input is the block-state attention output when steering is present
     touka_status_t st = TOUKA_OK;
+    const touka_buf_t gsrc_q = (fw->attn_in_q != nullptr && fw->scratch_qin != nullptr)
+                                   ? fw->scratch_qin : d_norm;
+    const touka_buf_t gsrc_k = (fw->attn_in_q != nullptr && fw->scratch_kin != nullptr)
+                                   ? fw->scratch_kin : d_norm;
+    const touka_buf_t gsrc_v = (fw->attn_in_q != nullptr && fw->scratch_vin != nullptr)
+                                   ? fw->scratch_vin : d_norm;
     if (L->q != nullptr) {
-        st = ops->trellis_gemv(d_q, L->q, d_norm, QDIM, HIDDEN, 0);
+        st = ops->trellis_gemv(d_q, L->q, gsrc_q, QDIM, HIDDEN, 0);
     }
     if (st == TOUKA_OK && L->k != nullptr) {
-        st = ops->trellis_gemv(d_k, L->k, d_norm, KDIM, HIDDEN, 0);
+        st = ops->trellis_gemv(d_k, L->k, gsrc_k, KDIM, HIDDEN, 0);
     }
     if (st == TOUKA_OK && L->v != nullptr) {
-        st = ops->trellis_gemv(d_v, L->v, d_norm, KDIM, HIDDEN, 0);
+        st = ops->trellis_gemv(d_v, L->v, gsrc_v, KDIM, HIDDEN, 0);
     }
     if (st != TOUKA_OK) {
         return st;
@@ -959,6 +1112,39 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         for (uint32_t k = 0; k < L->top_k && k < MAX_EXPERTS; k++) {
             selected[k] = L->moe_bufs[L->ids[k]];
         }
+        // official: h_mlp = block_attn_res(mlp_in_q, local_blocks + [h_post],
+        // post_attention_layernorm) — the MoE input is a block-state attention
+        // output, not a plain RMSNorm(h). d_norm currently holds the second
+        // norm output (h_post).
+        if (fw->mlp_in_q != nullptr) {
+            static float norm2_host[HIDDEN];
+            void *pinm = ops->pinned_alloc(hbytes);
+            if (pinm != nullptr) {
+                (void)ops->d2h_async(pinm, d_norm, 0, hbytes, 0);
+                (void)ops->sync_stream(0);
+                memcpy(norm2_host, pinm, hbytes);
+                ops->pinned_free(pinm);
+            }
+            const float *states[8];
+            int ns = 0;
+            for (int b = 0; b < n_blocks && ns < 7; b++) {
+                states[ns++] = blocks + (size_t)b * HIDDEN;
+            }
+            states[ns++] = norm2_host;
+            const float *lw = (L->ln2_w != nullptr)
+                                  ? (const float *)buf_payload_of_dev(fw, L->ln2_w)
+                                  : nullptr;
+            float tmp[HIDDEN];
+            block_attn_res1(fw->mlp_in_q, states, ns, lw, tmp);
+            void *pin2 = ops->pinned_alloc(hbytes);
+            if (pin2 != nullptr) {
+                memcpy(pin2, tmp, hbytes);
+                (void)ops->h2d_async(d_norm, 0, pin2, hbytes, 0);
+                (void)ops->sync_stream(0);
+                ops->pinned_free(pin2);
+            }
+        }
+
         // dn-side runtime gauge for this layer (signs offset per layer)
         if (fw->moe_dn_gauge != nullptr && fw->had_signs_dev != nullptr) {
             const unsigned b0 = layer * (fw->had_o_dim + fw->had_dn_dim);
@@ -972,6 +1158,19 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
                                     HIDDEN, INTERMEDIATE, layer, 0);
         if (st != TOUKA_OK) {
             return st;
+        }
+    }
+
+    // official visit(): boundary layers push the pre-layer hidden snapshot
+    // into the block-states list (i % 6 == 0 → new block)
+    if (layer % 6u == 0u && fw->n_blocks < 4) {
+        void *pin = ops->pinned_alloc(hbytes);
+        if (pin != nullptr) {
+            (void)ops->d2h_async(pin, fw->hidden_dev, 0, hbytes, 0);
+            (void)ops->sync_stream(0);
+            memcpy(fw->block_states_host[fw->n_blocks], pin, hbytes);
+            fw->n_blocks++;
+            ops->pinned_free(pin);
         }
     }
 
@@ -990,6 +1189,20 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         return TOUKA_ERR_INVALID_ARG;
     }
     fw->eval_t0 = now_seconds_impl();
+    // 0) final block attention: final = rms(block_attn_res(final_q, blocks, h))
+    //    (model.py: the logits path attends over the block states; the final
+    //    norm weight was folded into lm_head by the quantizer → identity)
+    if (fw->final_q != nullptr && fw->n_blocks > 0) {
+        const float *states[8];
+        int ns = 0;
+        for (int b = 0; b < fw->n_blocks && ns < 7; b++) {
+            states[ns++] = fw->block_states_host[b];
+        }
+        states[ns++] = hidden;
+        float tmp[HIDDEN];
+        block_attn_res1(fw->final_q, states, ns, nullptr, tmp);
+        memcpy(hidden, tmp, HIDDEN * sizeof(float));
+    }
     // 1) embed: int8 row lookup + per-row fp32 scale. The official
     // embed_int8.bin layout is fully determined by split.json:
     //   rows=200058, dim=2304, codes at [0, rows*dim), fp32 scales at
@@ -1049,11 +1262,15 @@ touka_status_t touka_forward_step(touka_forward_t *fw, int32_t token_id,
         fw->ops->pinned_free(pin);
         (void)fw->ops->sync_stream(0);
     }
+    fw->n_blocks = 0;
+    memcpy(fw->block_residual, hidden, HIDDEN * sizeof(float));
     for (uint32_t l = 0; l < fw->cfg.n_layers && l < MAX_LAYERS; l++) {
         const bool core = (l >= fw->cfg.core_start && l < fw->cfg.core_end);
         const uint32_t passes = core ? fw->cfg.core_passes : 1u;
         for (uint32_t p = 0; p < passes; p++) {
-            const touka_status_t st = forward_layer(fw, l, fw->hidden_dev);
+            const touka_status_t st = forward_layer(fw, l, fw->hidden_dev,
+                                                    &fw->block_states_host[0][0],
+                                                    fw->n_blocks);
             if (st != TOUKA_OK) {
                 TOUKA_LOGE("forward: layer %u (pass %u) failed: %s — %s", l, p,
                            touka_status_str(st), fw->ops->last_error());
