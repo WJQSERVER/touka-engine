@@ -171,3 +171,28 @@ route_scale 8× 放大后成为 logits 爆炸的主因。
   一次会话内看到逐层数值效果
 - scripts/t4_diag.py、t4_full.py、t4_rms3.py 进入 repo（exec 通道碎片化
   的稳定替代）
+
+## 2026-12-12：决定性发现——runtime 块 Hadamard hook（rotate_at_runtime）
+
+quantize.py `rotate_model` 的完整数学（此前完全缺失的一半）：
+```
+embed/lm_head: head = (E × (1+final_norm_w)) @ Q；E @ Q；final_norm 清零
+每层 ln: g = 1 + ln.weight → fold 进下游 (W×g)@Q；ln 清零 → norm 变无参 RMS ✓（我们正确）
+q/k/v: (W×g1)@Q ✓（我们正确）
+o_proj / down_proj: Qᵀ @ W @ R + **runtime pre-hook x ↦ x@R**
+  R = diag(signs) @ block_diag(Hadamard)，o: dim 3072/block 256/seed 1000+i
+                              dn: dim 1152/block 512/seed i
+  signs 来自 torch PRNG（C 不可复刻）→ scripts/gen_hadamard_signs.py 用真
+  torch 生成 → converted/layer_hadamard_signs.bin → runtime kernel
+```
+**缺失 x@R 意味着 o_proj/down_proj 在错误基中工作**——`y = x·Rᵀ·Wᵀ·Q`，
+逐层误差累积 = hidden 爆炸（rms 0.28→2620→113k）与符号乱码的主根因。
+
+### 待办（下一会话，确定性工程）
+1. VM 上跑 gen_hadamard_signs.py（需 torch + scipy；converter 顺带注册到
+   split.json）
+2. runtime：块 Hadamard kernel（256/512 块内 FWHT 或矩阵乘，signs 逐元素）
+   接在 o gemv 输入（d_attn）与 dn gemv 输入（act）前
+3. rel_pos_bias（rel_state/rel_post：rel_scale/proj/sink_w + log_scale）
+4. sconv4/dyn_conv4（线性层 K/V 的因果卷积）——线性 attention 前处理
+5. nvfp4 专家 + per-layer cold.bin 分页
