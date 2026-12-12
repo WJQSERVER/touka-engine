@@ -97,6 +97,14 @@ struct touka_forward {
     // telemetry (llama.cpp-style)
     touka_forward_stats_t stats;
     bool dbg_layers;                  // TOUKA_DEBUG_HIDDEN: per-layer RMS log
+    // ---- official block-state attention (model.py visit loop) ----
+    float blocks[4][HIDDEN];          // residual snapshots at block boundaries
+    int n_blocks;
+    float block_residual[HIDDEN];     // h snapshot at the last boundary
+    float *attn_in_q;                 // steering [4, H] fp32 (per-layer query rows)
+    float *mlp_in_q;                  // steering [1, H] fp32
+    float *final_q;                   // steering [1, H] fp32
+    touka_buf_t scratch_qin, scratch_kin, scratch_vin; // block_attn_res outputs
     touka_buf_t had_signs_dev;        // [24*(o_dim+dn_dim)] fp32 layer-major
     float *had_signs_host;            // host copy for per-layer offsets
     uint32_t had_o_dim, had_dn_dim, had_block;
