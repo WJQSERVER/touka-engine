@@ -44,7 +44,7 @@ cd /content/touka-engine
   BASE=https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB/resolve/main
   # HF throttles/drops long download bursts: retry + resume (-C -), and
   # verify each file landed non-trivially before moving on
-  for f in manifest.json split.json luts.safetensors routers_effort0.safetensors embed_int8.bin head_packed.safetensors head_meta.json l18_memory_ram.safetensors l18_memory_flash.bin tokenizer.json tokenizer_config.json; do
+  for f in manifest.json split.json luts.safetensors routers_effort0.safetensors embed_int8.bin head_packed.safetensors head_meta.json steering.safetensors l18_memory_ram.safetensors l18_memory_flash.bin tokenizer.json tokenizer_config.json; do
     curl -sS -L --retry 8 --retry-delay 5 -C - $BASE/$f -o repo/$f
   done
   for i in $(seq -w 0 23); do

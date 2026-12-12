@@ -2047,6 +2047,84 @@ int main(int argc, char **argv) {
             (void)head_out;
         }
 
+        // ---- steering.safetensors: norms/scales/query/sinks (transformers
+        //      names) — copied verbatim, with the layernorm weights recast to
+        //      fp32 (they are bf16/f16 in the official file and the runtime
+        //      rmsnorm kernel reads float) ----
+        {
+            char stg_src[512], stg_dst[512], norms_dst[512];
+            snprintf(stg_src, sizeof(stg_src), "%s/steering.safetensors", repo);
+            snprintf(stg_dst, sizeof(stg_dst), "%s/steering.safetensors", outdir);
+            snprintf(norms_dst, sizeof(norms_dst), "%s/norms_fp32.safetensors", outdir);
+            FILE *in = fopen(stg_src, "rb");
+            if (in == nullptr) {
+                fprintf(stderr, "refmt: WARNING steering.safetensors missing — "
+                                "layer norms run without weights\n");
+            } else {
+                fclose(in);
+                // verbatim copy (the runtime may want the original dtypes)
+                in = fopen(stg_src, "rb");
+                FILE *cp = fopen(stg_dst, "wb");
+                if (in != nullptr && cp != nullptr) {
+                    char cb[65536];
+                    size_t rr;
+                    while ((rr = fread(cb, 1, sizeof(cb), in)) > 0) {
+                        fwrite(cb, 1, rr, cp);
+                    }
+                    fclose(cp);
+                }
+                if (in != nullptr) fclose(in);
+                // fp32 recast of every *.layernorm.weight via a helper script
+                // (written to disk — no fragile inline quoting)
+                char helper[512], conv_cmd[1024];
+                snprintf(helper, sizeof(helper), "%s/recast_norms.py", outdir);
+                FILE *hp = fopen(helper, "wb");
+                if (hp != nullptr) {
+                    static const char *py =
+                        "import json,struct,sys\n"
+                        "import numpy as np\n"
+                        "src,dst=sys.argv[1],sys.argv[2]\n"
+                        "f=open(src,'rb');n=struct.unpack('<Q',f.read(8))[0]\n"
+                        "hdr=json.loads(f.read(n));base=8+n\n"
+                        "out={}\n"
+                        "for k,e in hdr.items():\n"
+                        "    if k=='__metadata__' or 'layernorm.weight' not in k: continue\n"
+                        "    f.seek(base+e['data_offsets'][0])\n"
+                        "    raw=f.read(e['data_offsets'][1]-e['data_offsets'][0])\n"
+                        "    dt=e['dtype'];shape=e['shape']\n"
+                        "    a=np.frombuffer(raw,dtype={'BF16':np.uint16,'F16':np.uint16,'F32':np.float32}.get(dt,np.uint16))\n"
+                        "    if dt in ('BF16','F16'):\n"
+                        "        u=a.astype(np.uint32)\n"
+                        "        sbit=(u&0x8000)<<16\n"
+                        "        expo=((u>>10)&0x1F)\n"
+                        "        enew=np.where(expo==0,0,expo-15+127)<<23\n"
+                        "        f32=(sbit|enew|(u&0x3FF)<<13).view(np.float32)\n"
+                        "        a=f32\n"
+                        "    out[k]=a.reshape(shape).astype(np.float32)\n"
+                        "ohdr={}\n"
+                        "off=0;obody=b''\n"
+                        "for k,v in out.items():\n"
+                        "    ohdr[k]={'dtype':'F32','shape':list(v.shape),'data_offsets':[off,off+v.nbytes]}\n"
+                        "    off+=v.nbytes;obody+=v.tobytes()\n"
+                        "oh=json.dumps(ohdr).encode()\n"
+                        "open(dst,'wb').write(struct.pack('<Q',len(oh))+oh+obody\n"
+                        ")\n"
+                        "print('norms:',len(out))\n";
+                    fwrite(py, 1, strlen(py), hp);
+                    fclose(hp);
+                    snprintf(conv_cmd, sizeof(conv_cmd),
+                             "python3 \"%s\" \"%s\" \"%s\" 2>&1",
+                             helper, stg_dst, norms_dst);
+                    if (system(conv_cmd) != 0) {
+                        fprintf(stderr, "refmt: WARNING fp32 norm recast failed "
+                                        "(norms run without weights)\n");
+                    } else {
+                        fprintf(stderr, "refmt: norms_fp32.safetensors written\n");
+                    }
+                }
+            }
+        }
+
         // ---- kept experts (P5a): decode + RHT bake + payload files ----
         {
             char sj_src[512];
