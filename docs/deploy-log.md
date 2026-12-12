@@ -230,3 +230,25 @@ block_attn_res: RMSNorm(stack(block_states + [h])) → softmax(stack @ q.T/√H)
 5. rel_state + sinks + K2V1 + log_scale（full 层）
 6. sconv4（sliding 层 K/V 卷积）
 7. route_scale 8 已修 ✓；softcap 30 已修 ✓；reduce 累加已修 ✓
+
+## 2026-12-13：block_states + block_attn_res 全链实现（代码完成）
+
+官方信息流核心落地（forward.c 重写，~250 行）：
+- **block_states 生命周期**：每步重置 n_blocks=0；boundary 层（i%6==0）
+  把进入层前的 hidden 快照 push 进 block_states_host[4]
+- **block_attn_res1**（decode T=1）：rmsnorm(states) → softmax(dot(q,st)/√H)
+  → 加权和 → 输出 RMSNorm(per-path 权重)
+- **q/k/v 输入改造**：gemv 源从 d_norm 切到 scratch_qin/kin/vin
+  （attn_in_q[0..2] 行 × states+[norm(h)]，输出 norm 复用 ln1_w 直至
+  per-path qkv_ln 权重接线）
+- **MoE 输入改造**：block_attn_res(mlp_in_q, states+[norm₂(h)], ln2_w)
+- **final block attention**：层栈后、lm_head 前
+  （final_norm 已被量化器 fold → 恒等）
+- steering query 加载（attention_input/mlp_input/final_input .query，
+  norms_fp32.safetensors 的 fp32）
+
+### 待 T4 验证清单
+1. steering.safetensors 下载（清单已含）→ converter 透传 + recast
+2. gen_hadamard_signs.py（torch）→ signs 文件 → 块 Hadamard hook 生效
+3. /v1/debug 曲线：hidden_rms 预期从 630 回落；/v1/debug 的 logits 统计
+4. 输出质量（若 block_states+gauge 正确，预期连贯语言）
