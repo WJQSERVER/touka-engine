@@ -316,8 +316,9 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
                      "model.layers.%u.input_layernorm.weight", l);
             snprintf(ln2_name, sizeof(ln2_name),
                      "model.layers.%u.post_attention_layernorm.weight", l);
-            L->ln1_w = load_tensor(fw->ops, repo, ln1_name);
-            L->ln2_w = load_tensor(fw->ops, repo, ln2_name);
+            layer_weights_t *Lw = &fw->layers[l];
+            Lw->ln1_w = load_tensor(fw->ops, repo, ln1_name);
+            Lw->ln2_w = load_tensor(fw->ops, repo, ln2_name);
         }
     }
     TOUKA_LOGI("forward: %u attention projection tensors loaded (%u layers x 4)",
