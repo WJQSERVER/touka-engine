@@ -252,3 +252,13 @@ block_attn_res: RMSNorm(stack(block_states + [h])) → softmax(stack @ q.T/√H)
 2. gen_hadamard_signs.py（torch）→ signs 文件 → 块 Hadamard hook 生效
 3. /v1/debug 曲线：hidden_rms 预期从 630 回落；/v1/debug 的 logits 统计
 4. 输出质量（若 block_states+gauge 正确，预期连贯语言）
+
+## 2026-12-13（续）：signs 生成修正 + hidden_rms 正常化
+
+- **hidden_rms 0.7835**（stale residual block 修复后从 630/113k 回落正常 ✓✓）
+- **signs 生成修正**：dn 侧 `block_hadamard(1152, 512)` 数学上不可构造
+  （1152//512=2 → 1024 宽 block_diag）——结合 golden dn 对拍匹配（3.6%），
+  **官方 dn 位流确认无 R fold → dn 无 hook**（plugin 的 dn gauge 保持 null）
+- signs 生成器改为 o-only（3072/256，12 整块 ✓ seed 1000+i）
+- t4_e2e/t4_patient：单 exec 全链（deploy 等待 → signs → pull → rebuild →
+  serve → 推理 → 诊断），落盘 /content/final2.json、/content/e2e_g2.json
