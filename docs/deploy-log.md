@@ -262,3 +262,22 @@ block_attn_res: RMSNorm(stack(block_states + [h])) → softmax(stack @ q.T/√H)
 - signs 生成器改为 o-only（3072/256，12 整块 ✓ seed 1000+i）
 - t4_e2e/t4_patient：单 exec 全链（deploy 等待 → signs → pull → rebuild →
   serve → 推理 → 诊断），落盘 /content/final2.json、/content/e2e_g2.json
+
+## 2026-12-13（终）：gauge 生效确认 + 残余问题定性
+
+- **signs 头解析修复**（o_block 字段阻断 sscanf）→
+  `block-Hadamard signs loaded (o=3072 dn=1152)` ✅
+- **o 侧 gauge 真实生效**：hidden_rms 0.7927（gauge 正交 → 残差流稳定 ✓）
+- 输出仍为符号乱码（两个 prompt 输出不同 = 输入响应 ✓）
+
+### 定性：残差流健康，问题在 attention 打分的精细机制
+爆炸已解（route_scale 8× 不再触发 NaN）。残余的符号乱码来自 attention
+打分与官方的差异——缺失：rel_logits + sinks（每层的打分偏置与吸收项）、
+log_scale（full 层 q 的位置缩放）、q_post 的 l2_clip、K2V1 两级检索语义。
+这些是**信息质量**问题（非数值爆炸），需要 rel_state/rel_post 管线。
+
+### 下一会话路线（docs/architecture-gap.md #11/#12）
+1. rel_state/rel_post 管线（rel_scale/rel_proj/sink_w——steering 已就位）
+2. decode_attention 的 rel_logits + sinks 融合（k8v4 kernel 扩展）
+3. log_scale（log_scaling_alpha/n_floor，config 读取）
+4. q_post l2_clip（q gemv 后）
