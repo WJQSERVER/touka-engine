@@ -39,7 +39,10 @@ def main(repo, out_path):
     blob = b""
     for i in range(n_layers):
         Ro = block_hadamard(o_dim, o_block, 1000 + i)
-        Rd = block_hadamard(dn_dim, dn_block, i)
+        # dn-side: block_hadamard(1152, 512) is ill-formed (1152//512 = 2 →
+        # a 1024-wide block_diag) AND our golden dn match (rel 3.6%) proves
+        # the official dn bitstream carries NO R fold — dn gets no hook.
+        d_s = torch.ones(dn_dim)
         # store the DIAGONAL SIGNS and the block hadamard is the fixed
         # Sylvester matrix (rebuilt in C); signs are layer-specific.
         o_signs = torch.diagonal(Ro).to(torch.float32)  # includes random signs
@@ -47,7 +50,7 @@ def main(repo, out_path):
         # NOTE: diagonal(R) mixes signs with the hadamard's own diagonal — the
         # runtime needs signs and H separately. Recompute both pieces:
         o_s = torch.where(torch.rand(o_dim, generator=torch.Generator().manual_seed(1000 + i)) < 0.5, -1.0, 1.0)
-        d_s = torch.where(torch.rand(dn_dim, generator=torch.Generator().manual_seed(i)) < 0.5, -1.0, 1.0)
+        d_s = torch.ones(dn_dim)
         layers.append({"layer": i, "o_signs": o_s.tolist(), "dn_signs": d_s.tolist()})
         blob += o_s.to(torch.float32).numpy().tobytes()
         blob += d_s.to(torch.float32).numpy().tobytes()
