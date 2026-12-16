@@ -43,10 +43,6 @@ def main(repo, out_path):
         # a 1024-wide block_diag) AND our golden dn match (rel 3.6%) proves
         # the official dn bitstream carries NO R fold — dn gets no hook.
         d_s = torch.ones(dn_dim)
-        # store the DIAGONAL SIGNS and the block hadamard is the fixed
-        # Sylvester matrix (rebuilt in C); signs are layer-specific.
-        o_signs = torch.diagonal(Ro).to(torch.float32)  # includes random signs
-        dn_signs = torch.diagonal(Rd).to(torch.float32)
         # NOTE: diagonal(R) mixes signs with the hadamard's own diagonal — the
         # runtime needs signs and H separately. Recompute both pieces:
         o_s = torch.where(torch.rand(o_dim, generator=torch.Generator().manual_seed(1000 + i)) < 0.5, -1.0, 1.0)
