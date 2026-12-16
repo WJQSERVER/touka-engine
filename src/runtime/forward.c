@@ -577,10 +577,17 @@ touka_status_t touka_forward_init(const touka_forward_config_t *cfg, touka_forwa
             char hdr_line[256] = {0};
             if (fgets(hdr_line, sizeof(hdr_line), hf) != nullptr) {
                 int n_layers = 0, o_dim = 0, dn_dim = 0;
-                if (sscanf(hdr_line, "{\"layers\": %d, \"o_dim\": %d, "
-                                          "\"dn_dim\": %d",
-                           &n_layers, &o_dim, &dn_dim) == 3 &&
-                    n_layers > 0 && (uint32_t)n_layers <= MAX_LAYERS && o_dim > 0 &&
+                // parse fields individually (the header carries o_block between
+                // o_dim and dn_dim — a single sscanf pattern would mis-match)
+                {
+                    const char *lp = strstr(hdr_line, "\"layers\"");
+                    const char *op = strstr(hdr_line, "\"o_dim\"");
+                    const char *dp = strstr(hdr_line, "\"dn_dim\"");
+                    if (lp != nullptr) n_layers = (int)strtol(strchr(lp, ':') + 1, nullptr, 10);
+                    if (op != nullptr) o_dim = (int)strtol(strchr(op, ':') + 1, nullptr, 10);
+                    if (dp != nullptr) dn_dim = (int)strtol(strchr(dp, ':') + 1, nullptr, 10);
+                }
+                if (n_layers > 0 && (uint32_t)n_layers <= MAX_LAYERS && o_dim > 0 &&
                     dn_dim > 0) {
                     const size_t per_layer = ((size_t)o_dim + (size_t)dn_dim) * 4u;
                     const size_t total = (size_t)n_layers * per_layer;
