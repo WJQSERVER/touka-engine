@@ -700,6 +700,22 @@ void touka_forward_free(touka_forward_t *fw) {
 // Device-resident layer execution: d_hidden carries the token state in GPU
 // memory across ALL layers (zero H2D/D2H per layer — the old version did 48
 // uploads + 48 downloads per token, ~55 ms of sync latency on Colab's 2 vCPUs).
+// ---- official q/k/v post-processing (model.py kv_post / q_post) -------------
+// l2_clip: x * clamp(threshold / (norm + 1e-6), max=1.0) — row-wise.
+static void l2_clip_row(float *x, uint32_t n, float threshold) {
+    double ss = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        ss += (double)x[i] * x[i];
+    }
+    const float norm = (float)sqrt(ss);
+    const float scale = (threshold / (norm + 1e-6f) < 1.0f)
+                            ? (threshold / (norm + 1e-6f))
+                            : 1.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] *= scale;
+    }
+}
+
 // ---- official block-state attention (model.py block_attn_res, T=1) ----------
 // st[s] = rmsnorm(states[s]) (weightless); w[s] = softmax(dot(st[s], q)/sqrt(H));
 // out = sum w[s]*st[s], then RMSNorm(out, ln_w). ln_w may be null.
@@ -884,6 +900,25 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
     }
     if (st != TOUKA_OK) {
         return st;
+    }
+
+    // 2b) official kv_post: k = l2_clip(k_raw, 8.0); v = rms_norm(v_raw)
+    //     (weightless RMSNorm; the K2V1 cache stores these post-processed)
+    {
+        void *pin = ops->pinned_alloc(KDIM * sizeof(float));
+        void *pin2 = ops->pinned_alloc(KDIM * sizeof(float));
+        if (pin != nullptr && pin2 != nullptr) {
+            (void)ops->d2h_async(pin, d_k, 0, KDIM * sizeof(float), 0);
+            (void)ops->d2h_async(pin2, d_v, 0, KDIM * sizeof(float), 0);
+            (void)ops->sync_stream(0);
+            l2_clip_row((float *)pin, KDIM, 8.0f);
+            vec_rmsnorm((const float *)pin2, (float *)pin2, nullptr, KDIM);
+            (void)ops->h2d_async(d_k, 0, pin, KDIM * sizeof(float), 0);
+            (void)ops->h2d_async(d_v, 0, pin2, KDIM * sizeof(float), 0);
+            (void)ops->sync_stream(0);
+            ops->pinned_free(pin);
+            ops->pinned_free(pin2);
+        }
     }
 
     // 3) attention: linear (20 layers) or global softmax (4 layers)
