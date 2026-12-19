@@ -12,7 +12,8 @@ with open(p, "rb") as f:
     hlen = struct.unpack("<Q", f.read(8))[0]
     hdr_bytes = f.read(hlen)
 hdr = json.loads(hdr_bytes)
-print("header len:", hlen, "tensors:", len(hdr) - 1)
+print("header len:", hlen, "tensors:", len(hdr))
+print("raw header head:", hdr_bytes[:200])
 MAX_TENSOR_NAME = 128
 bad = 0
 for name, te in hdr.items():
