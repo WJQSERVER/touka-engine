@@ -7,7 +7,7 @@ def sh(cmd):
 # python-side: replicate st_entry_cb over the lm_head header exactly,
 # checking EVERY branch the C code can take
 d = "/content/touka-engine/converted"
-p = f"{d}/lm_head.safetensors"
+p = f"{d}/head_packed.safetensors"
 with open(p, "rb") as f:
     hlen = struct.unpack("<Q", f.read(8))[0]
     hdr_bytes = f.read(hlen)
@@ -15,6 +15,7 @@ hdr = json.loads(hdr_bytes)
 print("header len:", hlen, "tensors:", len(hdr))
 print("raw header head:", hdr_bytes[:200])
 MAX_TENSOR_NAME = 128
+DTOK = {"U8","I8","U32","I32","F16","F32","BF16"}
 bad = 0
 for name, te in hdr.items():
     klen = len(name)
@@ -28,7 +29,7 @@ for name, te in hdr.items():
         print(f"ESCAPE FAIL: {name}")
         bad += 1
     dt = te["dtype"]
-    if len(dt) >= 8:
-        print(f"DTYPE LEN FAIL: {dt}")
+    if dt not in DTOK:
+        print(f"DTYPE UNKNOWN: {name} {dt}")
         bad += 1
 print("cb check:", "FAIL" if bad else "all OK")
