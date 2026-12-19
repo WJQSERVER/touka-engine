@@ -303,3 +303,15 @@ log_scale（full 层 q 的位置缩放）、q_post 的 l2_clip、K2V1 两级检�
 ### 诊断工具链（scripts/，全部入库）
 t4_diag/t4_full/t4_rms3/t4_patient/t4_e2e/t4_validate_all/verify_v3/
 scan_st/t4_steps3——单 exec 全链，落盘 /content/*.json
+
+## 2026-12-13（收敛）：kv_post 回退 + 爆炸源仍开放
+
+- kv_post 的 host 往返实现引入 7e9 爆炸 → **回退**（l2_clip_row 移除，
+  待 GPU 侧实现时 reintroduce）。回退后 dbg-hidden **仍 7e9** →
+  **kv_post 非根因**（或与既有缺陷共因）
+- hidden_rms 0.64（无 kv_post 的健康基线 ✓）
+- **7e9 爆炸源候选**（均已在链上）：block_attn_res1 的 softmax 饱和、
+  块 Hadamard hook 的 o 侧、MoE dn 的 gauge、o_gate
+
+### 下轮：扩展 TOUKA_DEBUG_HIDDEN → k/v/attn/moe 各中间量的 RMS
+一次运行即可定位 7e9 的注入点（与 hidden 曲线同机制，代码已熟）。
