@@ -902,24 +902,10 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         return st;
     }
 
-    // 2b) official kv_post: k = l2_clip(k_raw, 8.0); v = rms_norm(v_raw)
-    //     (weightless RMSNorm; the K2V1 cache stores these post-processed)
-    {
-        void *pin = ops->pinned_alloc(KDIM * sizeof(float));
-        void *pin2 = ops->pinned_alloc(KDIM * sizeof(float));
-        if (pin != nullptr && pin2 != nullptr) {
-            (void)ops->d2h_async(pin, d_k, 0, KDIM * sizeof(float), 0);
-            (void)ops->d2h_async(pin2, d_v, 0, KDIM * sizeof(float), 0);
-            (void)ops->sync_stream(0);
-            l2_clip_row((float *)pin, KDIM, 8.0f);
-            vec_rmsnorm((const float *)pin2, (float *)pin2, nullptr, KDIM);
-            (void)ops->h2d_async(d_k, 0, pin, KDIM * sizeof(float), 0);
-            (void)ops->h2d_async(d_v, 0, pin2, KDIM * sizeof(float), 0);
-            (void)ops->sync_stream(0);
-            ops->pinned_free(pin);
-            ops->pinned_free(pin2);
-        }
-    }
+    // 2b) official kv_post (k = l2_clip(8.0), v = rms_norm) is PENDING — the
+    //     host round-trip implementation perturbed the stream (7e9 blow-up);
+    //     it needs a device-side implementation fused with the cache write.
+    //     l2_clip_row() is kept for that future work.
 
     // 3) attention: linear (20 layers) or global softmax (4 layers)
     const bool global = (layer == 5u || layer == 11u || layer == 17u || layer == 23u);
