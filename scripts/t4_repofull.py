@@ -25,4 +25,4 @@ print(sh("cd /content/touka-engine && export PATH=/tmp/llvm23/bin:$PATH && "
          "clang-23 -std=c23 -O1 -g -Iinclude /tmp/repo_full.c src/loader/loader.c "
          "src/loader/json_scan.c src/loader/tokenizer.c src/util/*.c src/pal/pal_posix.c "
          "-lm -lpthread -o /tmp/repo_full 2>&1 | head -4"))
-print(sh("/tmp/repo_full 2>&1 | tail -8"))
+print(sh("/tmp/repo_full > /tmp/repo_full.out 2>&1; cat /tmp/repo_full.out | grep dbg | head -30; tail -2 /tmp/repo_full.out"))
