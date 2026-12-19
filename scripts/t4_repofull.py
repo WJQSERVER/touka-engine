@@ -21,7 +21,7 @@ int main(void) {
 }
 '''
 open("/tmp/repo_full.c","w").write(test)
-print(sh("cd /content/touka-engine && export PATH=/tmp/llvm23/bin:$PATH && "
+print(sh("cd /content/touka-engine && git fetch --depth 1 origin main && git reset --hard FETCH_HEAD >/dev/null && export PATH=/tmp/llvm23/bin:$PATH && "
          "clang-23 -std=c23 -O1 -g -Iinclude /tmp/repo_full.c src/loader/loader.c "
          "src/loader/json_scan.c src/loader/tokenizer.c src/util/*.c src/pal/pal_posix.c "
          "-lm -lpthread -o /tmp/repo_full 2>&1 | head -4"))
