@@ -129,6 +129,7 @@ static bool st_entry_cb(void *ud, touka_json_span_t key, touka_json_span_t val) 
     st_ctx_t *ctx = (st_ctx_t *)ud;
 
     if (key.n < 2 || key.p[0] != '"') {
+        TOUKA_LOGE("dbg-cb: key format (n=%zu)", key.n);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
@@ -142,6 +143,9 @@ static bool st_entry_cb(void *ud, touka_json_span_t key, touka_json_span_t val) 
         return true; // metadata block is skipped but must stay well-formed
     }
     if (klen == 0 || klen >= TOUKA_REPO_MAX_TENSOR_NAME) {
+        char nm[64] = {0};
+        memcpy(nm, kname, klen < 63 ? klen : 63);
+        TOUKA_LOGE("dbg-cb: name len %zu (%s)", klen, nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
@@ -149,27 +153,40 @@ static bool st_entry_cb(void *ud, touka_json_span_t key, touka_json_span_t val) 
     // dtype
     touka_json_span_t v;
     if (touka_json_obj_get(val, "dtype", &v) != TOUKA_OK) {
+        char nm[64] = {0};
+        memcpy(nm, kname, klen < 63 ? klen : 63);
+        TOUKA_LOGE("dbg-cb: %s dtype get FAIL", nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
     char dtype[8];
     if (touka_json_str(v, dtype, sizeof(dtype), nullptr) != TOUKA_OK) {
+        char nm[64] = {0};
+        memcpy(nm, kname, klen < 63 ? klen : 63);
+        TOUKA_LOGE("dbg-cb: %s dtype str FAIL", nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
     const size_t dtsz = dtype_size(dtype);
     if (dtsz == 0) {
+        char nm[64] = {0};
+        memcpy(nm, kname, klen < 63 ? klen : 63);
+        TOUKA_LOGE("dbg-cb: %s unknown dtype %s", nm, dtype);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
 
     // shape
+    char nm[64] = {0};
+    memcpy(nm, kname, klen < 63 ? klen : 63);
     if (touka_json_obj_get(val, "shape", &v) != TOUKA_OK) {
+        TOUKA_LOGE("dbg-cb: %s shape get FAIL", nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
     size_t nd = 0;
     if (touka_json_arr_count(v, &nd) != TOUKA_OK || nd == 0 || nd > TOUKA_REPO_MAX_SHAPE_DIMS) {
+        TOUKA_LOGE("dbg-cb: %s shape count FAIL (%zu)", nm, nd);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
@@ -177,6 +194,7 @@ static bool st_entry_cb(void *ud, touka_json_span_t key, touka_json_span_t val) 
     for (size_t i = 0; i < nd; i++) {
         touka_json_span_t dv;
         if (touka_json_arr_at(v, i, &dv) != TOUKA_OK || touka_json_u64(dv, &dims[i]) != TOUKA_OK) {
+            TOUKA_LOGE("dbg-cb: %s dim %zu FAIL", nm, i);
             ctx->err = TOUKA_ERR_FORMAT;
             return false;
         }
@@ -184,28 +202,34 @@ static bool st_entry_cb(void *ud, touka_json_span_t key, touka_json_span_t val) 
 
     // data_offsets
     if (touka_json_obj_get(val, "data_offsets", &v) != TOUKA_OK) {
+        TOUKA_LOGE("dbg-cb: %s offsets get FAIL", nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
     size_t noff = 0;
     uint64_t off[2] = {0, 0};
     if (touka_json_arr_count(v, &noff) != TOUKA_OK || noff != 2) {
+        TOUKA_LOGE("dbg-cb: %s offsets count FAIL", nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
     for (size_t i = 0; i < 2; i++) {
         touka_json_span_t ov;
         if (touka_json_arr_at(v, i, &ov) != TOUKA_OK || touka_json_u64(ov, &off[i]) != TOUKA_OK) {
+            TOUKA_LOGE("dbg-cb: %s off %zu FAIL", nm, i);
             ctx->err = TOUKA_ERR_FORMAT;
             return false;
         }
     }
     if (off[0] > off[1]) {
+        TOUKA_LOGE("dbg-cb: %s off[0]>off[1]", nm);
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
     uint64_t abs_end = 0;
     if (ckd_add(&abs_end, ctx->data_base, off[1]) || abs_end > ctx->map_len) {
+        TOUKA_LOGE("dbg-cb: %s extends past EOF (abs_end=%llu map_len=%zu)", nm,
+                   (unsigned long long)abs_end, ctx->map_len);
         ctx->err = TOUKA_ERR_FORMAT; // tensor extends past end of file
         return false;
     }
@@ -225,6 +249,9 @@ static bool st_entry_cb(void *ud, touka_json_span_t key, touka_json_span_t val) 
         return false;
     }
     if (expected != off[1] - off[0]) {
+        TOUKA_LOGE("dbg-cb: %s prod mismatch (%llu != %llu)", nm,
+                   (unsigned long long)expected,
+                   (unsigned long long)(off[1] - off[0]));
         ctx->err = TOUKA_ERR_FORMAT;
         return false;
     }
