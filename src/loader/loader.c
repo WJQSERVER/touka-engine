@@ -94,6 +94,9 @@ static size_t dtype_size(const char *dtype) {
     if (strcmp(dtype, "I16") == 0) return 2;
     if (strcmp(dtype, "I8") == 0) return 1;
     if (strcmp(dtype, "U8") == 0) return 1;
+    if (strcmp(dtype, "U16") == 0) return 2;
+    if (strcmp(dtype, "U32") == 0) return 4;  // official head_packed code streams
+    if (strcmp(dtype, "U64") == 0) return 8;
     return 0;
 }
 
