@@ -281,3 +281,25 @@ log_scale（full 层 q 的位置缩放）、q_post 的 l2_clip、K2V1 两级检�
 2. decode_attention 的 rel_logits + sinks 融合（k8v4 kernel 扩展）
 3. log_scale（log_scaling_alpha/n_floor，config 读取）
 4. q_post l2_clip（q gemv 后）
+
+## 2026-12-13（深夜）：FORMAT 定位收窄至 loader 的 map/sha/parse 层
+
+诊断证据链（本轮）：
+1. split.json JSON 层 **59 条全部 OK**（独立 span 的 C 分步验证——
+   之前的 FAIL 是测试脚本自身变量复用 bug）
+2. pre-cap logits ±491465（**lm_head gemv 正常**，hidden 113k 非零）
+3. /v1/debug 的 logits 0.0 是**统计被 env 门控**（已修：无条件更新）
+4. scan：26 个 safetensors 的 header/offsets/dtype 全合法
+5. **FORMAT 无 LOGE 输出** → 错误在 parse_files_array 的 map/sha 段或
+   parse_safetensors 的无 LOGE 分支
+
+### 残余问题定性
+- hidden 尺度健康（0.79 稳定，route_scale 8× 不再爆炸）
+- 符号乱码 = attention 打分的精细机制缺失（rel/sinks/log_scale/clip——
+  信息质量问题）
+- repo_open FORMAT = loader 深层（下一会话：loader.c 加临时 LOGE 或
+  repo_test 链接完整 loader 分步）
+
+### 诊断工具链（scripts/，全部入库）
+t4_diag/t4_full/t4_rms3/t4_patient/t4_e2e/t4_validate_all/verify_v3/
+scan_st/t4_steps3——单 exec 全链，落盘 /content/*.json
