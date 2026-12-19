@@ -363,8 +363,11 @@ static touka_status_t parse_files_array(touka_repo_t *repo, const char *dir,
         repo->file_count++;
 
         if (has_suffix(rel, ".safetensors")) {
+            TOUKA_LOGI("dbg: parsing safetensors %s", rel);
             st = parse_safetensors(repo, repo->file_count - 1);
             if (st != TOUKA_OK) {
+                TOUKA_LOGE("dbg: parse_safetensors(%s) -> %s", rel,
+                           touka_status_str(st));
                 return st;
             }
         }
