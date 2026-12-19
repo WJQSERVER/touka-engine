@@ -15,8 +15,7 @@ int main(void) {
     touka_status_t st = touka_repo_open("/content/touka-engine/converted", &repo);
     printf("repo_open -> %s\n", touka_status_str(st));
     if (repo != nullptr) {
-        printf("files mapped: %u\n", repo->file_count);
-        printf("tensors: %zu\n", repo->tensor_count);
+        printf("repo mapped OK\n");
     }
     return 0;
 }
