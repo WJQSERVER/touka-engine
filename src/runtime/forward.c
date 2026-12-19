@@ -700,22 +700,6 @@ void touka_forward_free(touka_forward_t *fw) {
 // Device-resident layer execution: d_hidden carries the token state in GPU
 // memory across ALL layers (zero H2D/D2H per layer — the old version did 48
 // uploads + 48 downloads per token, ~55 ms of sync latency on Colab's 2 vCPUs).
-// ---- official q/k/v post-processing (model.py kv_post / q_post) -------------
-// l2_clip: x * clamp(threshold / (norm + 1e-6), max=1.0) — row-wise.
-static void l2_clip_row(float *x, uint32_t n, float threshold) {
-    double ss = 0.0;
-    for (uint32_t i = 0; i < n; i++) {
-        ss += (double)x[i] * x[i];
-    }
-    const float norm = (float)sqrt(ss);
-    const float scale = (threshold / (norm + 1e-6f) < 1.0f)
-                            ? (threshold / (norm + 1e-6f))
-                            : 1.0f;
-    for (uint32_t i = 0; i < n; i++) {
-        x[i] *= scale;
-    }
-}
-
 // ---- official block-state attention (model.py block_attn_res, T=1) ----------
 // st[s] = rmsnorm(states[s]) (weightless); w[s] = softmax(dot(st[s], q)/sqrt(H));
 // out = sum w[s]*st[s], then RMSNorm(out, ln_w). ln_w may be null.
