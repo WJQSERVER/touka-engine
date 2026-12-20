@@ -315,3 +315,18 @@ scan_st/t4_steps3——单 exec 全链，落盘 /content/*.json
 
 ### 下轮：扩展 TOUKA_DEBUG_HIDDEN → k/v/attn/moe 各中间量的 RMS
 一次运行即可定位 7e9 的注入点（与 hidden 曲线同机制，代码已熟）。
+
+## 2026-12-20：中间量 instrumentation 完成（9 探针点）
+
+TOUKA_DEBUG_HIDDEN 现在输出每层的完整中间量 RMS：
+```
+dbg-mid: layer N norm=… q=… k=… v=… attn=…        （①②③④⑤）
+dbg-mid: layer N gate_attn=… o_out=…              （⑥⑦）
+dbg-mid: layer N norm2=… (MoE input)              （⑧）
+dbg-mid: layer N hidden_after_moe=…               （⑨）
+dbg-hidden: layer N rms=…                         （层末残差流）
+```
+9 个探针覆盖：第一次 norm / q/k/v raw / attention / gate 后 attn / o 输出 /
+第二次 norm（MoE 输入）/ MoE 后残差流。**一次运行即可定位 7e9 注入点**。
+
+代码推送（ee6d3f5），T4 池深夜关闭——下次窗口第一个命令即出根因。
