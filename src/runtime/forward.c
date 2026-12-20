@@ -755,7 +755,7 @@ static void block_attn_res1(const float *query, const float **states, int ns,
 }
 
 // TOUKA_DEBUG_HIDDEN helper: RMS of a device buffer (d2h + reduce).
-static float dev_rms(const touka_forward_t *fw, const touka_tensor_ops_t *ops,
+static float dev_rms(const touka_tensor_ops_t *ops,
                      touka_buf_t buf, uint32_t n) {
     void *pin = ops->pinned_alloc(n * sizeof(float));
     if (pin == nullptr) return -1.0f;
@@ -1189,7 +1189,7 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         }
         if (fw->dbg_layers) {
             TOUKA_LOGI("dbg-mid: layer %u hidden_after_moe=%.4f", layer,
-                       dev_rms(fw, ops, d_hidden, HIDDEN));
+                       dev_rms(ops, d_hidden, HIDDEN));
         }
     }
 
