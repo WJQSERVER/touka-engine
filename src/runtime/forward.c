@@ -754,6 +754,22 @@ static void block_attn_res1(const float *query, const float **states, int ns,
     }
 }
 
+// TOUKA_DEBUG_HIDDEN helper: RMS of a device buffer (d2h + reduce).
+static float dev_rms(const touka_forward_t *fw, const touka_tensor_ops_t *ops,
+                     touka_buf_t buf, uint32_t n) {
+    void *pin = ops->pinned_alloc(n * sizeof(float));
+    if (pin == nullptr) return -1.0f;
+    (void)ops->d2h_async(pin, buf, 0, n * sizeof(float), 0);
+    (void)ops->sync_stream(0);
+    double ss = 0.0;
+    const float *hv = (const float *)pin;
+    for (uint32_t i = 0; i < n; i++) {
+        ss += (double)hv[i] * hv[i];
+    }
+    ops->pinned_free(pin);
+    return (float)sqrt(ss / n);
+}
+
 // TOUKA_DEBUG_HIDDEN: log the residual-stream RMS after every layer — finds
 // the first NaN-producing layer in one run.
 static void debug_layer_hidden(touka_forward_t *fw, uint32_t layer) {
@@ -1170,6 +1186,10 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
                                     HIDDEN, INTERMEDIATE, layer, 0);
         if (st != TOUKA_OK) {
             return st;
+        }
+        if (fw->dbg_layers) {
+            TOUKA_LOGI("dbg-mid: layer %u hidden_after_moe=%.4f", layer,
+                       dev_rms(fw, ops, d_hidden, HIDDEN));
         }
     }
 
