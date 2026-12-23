@@ -975,6 +975,13 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         return st;
     }
 
+    if (fw->dbg_layers) {
+        TOUKA_LOGI("dbg-mid: layer %u norm=%.4f q=%.4f k=%.4f v=%.4f attn=%.4f",
+                   layer, dev_rms(ops, d_norm, HIDDEN), dev_rms(ops, d_q, QDIM),
+                   dev_rms(ops, d_k, KDIM), dev_rms(ops, d_v, KDIM),
+                   dev_rms(ops, fw->scratch_attn, QDIM));
+    }
+
     // 3b) gated attention: attn *= sigmoid(o_gate(norm)) (official gate_mul)
     if (L->o_gate != nullptr && fw->gate_mul != nullptr) {
         if (fw->scratch_gate != nullptr) {
@@ -1003,6 +1010,11 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
         if (hst != 0) {
             return TOUKA_ERR_RANGE;
         }
+    }
+
+    if (fw->dbg_layers) {
+        TOUKA_LOGI("dbg-mid: layer %u gate_attn=%.4f o_out=%.4f", layer,
+                   dev_rms(ops, fw->scratch_attn, QDIM), dev_rms(ops, d_o, HIDDEN));
     }
 
     // 4a) attention residual: hidden += o_out
@@ -1061,6 +1073,11 @@ static touka_status_t forward_layer(touka_forward_t *fw, uint32_t layer,
                     HIDDEN);
         (void)ops->h2d_async(d_norm, 0, pin, hbytes, 0);
         ops->pinned_free(pin);
+    }
+
+    if (fw->dbg_layers) {
+        TOUKA_LOGI("dbg-mid: layer %u norm2=%.4f (MoE input)", layer,
+                   dev_rms(ops, d_norm, HIDDEN));
     }
 
     // 4c) router (reads the SECOND norm output)
