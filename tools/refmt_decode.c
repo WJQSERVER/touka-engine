@@ -2130,7 +2130,11 @@ int main(int argc, char **argv) {
         // TOUKA_SKIP_EXPERTS=1: skip dense payload conversion (10.7 GB, ~13 min
         // on a 2-vCPU VM) — MoE runs without experts; used to validate the
         // attention stack first on short-lived VMs.
-        const int skip_experts = (getenv("TOUKA_SKIP_EXPERTS") != nullptr);
+        int skip_experts = 0;
+        for (int ai = 4; ai < argc; ai++) {
+            if (strcmp(argv[ai], "--skip-experts") == 0) skip_experts = 1;
+        }
+        if (getenv("TOUKA_SKIP_EXPERTS") != nullptr) skip_experts = 1;
         if (skip_experts) {
             fprintf(stderr, "refmt: TOUKA_SKIP_EXPERTS set — dense expert payloads skipped (MoE disabled)\n");
         }
