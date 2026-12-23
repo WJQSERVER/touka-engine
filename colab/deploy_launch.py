@@ -57,7 +57,7 @@ cd /content/touka-engine
     done
   done
   echo "=== phase 4: convert $(date +%H:%M) ==="
-  build/touka_refmt_decode convert repo converted
+  build/touka_refmt_decode convert repo converted --skip-experts
   cp tokenizer.json converted/ 2>/dev/null || cp repo/tokenizer.json converted/
   echo "=== phase 5: serve + inference $(date +%H:%M) ==="
   export TOUKA_MODEL_DIR=/content/touka-engine/converted
