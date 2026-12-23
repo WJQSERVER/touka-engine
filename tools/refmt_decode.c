@@ -2160,9 +2160,12 @@ int main(int argc, char **argv) {
                                  (size_t)(2u * EXPERT_I + EXPERT_H) * 4u + 64u));
                 // two workers (even/odd layers) — the decode+bake is the
                 // dominant cost (1059 experts x ~1.5 s on a 2-vCPU VM)
+                if (skip_experts) {
+                    fprintf(stderr, "refmt: experts conversion skipped\n");
+                }
                 exp_job_t ejobs[2] = {
-                    {repo, outdir, split_text, n_layers, 0u, {{0}}, {0}, {0}},
-                    {repo, outdir, split_text, n_layers, 1u, {{0}}, {0}, {0}},
+                    {repo, outdir, split_text, skip_experts ? 0u : n_layers, 0u, {{0}}, {0}, {0}},
+                    {repo, outdir, split_text, skip_experts ? 0u : n_layers, 1u, {{0}}, {0}, {0}},
                 };
                 pthread_t eth[2];
                 if (pthread_create(&eth[0], nullptr, convert_experts_worker, &ejobs[0]) != 0 ||
