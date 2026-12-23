@@ -330,3 +330,25 @@ dbg-hidden: layer N rms=…                         （层末残差流）
 第二次 norm（MoE 输入）/ MoE 后残差流。**一次运行即可定位 7e9 注入点**。
 
 代码推送（ee6d3f5），T4 池深夜关闭——下次窗口第一个命令即出根因。
+
+## 2026-12-13（深夜 2）：9 探针首战——尺度错位定位
+
+第一次完整 dbg-mid 曲线（layer 0）：
+```
+norm=0.3317（健康）→ q/k/v gemv 输出 = 28220/29117/28239（~2000× 官方）
+→ attn=2.8e14 → gate_attn=3e15 → o_out=2.3e19 → hidden 爆炸
+→ norm2=0（第二次 norm 的输出全 0——ln2_w 也异常）
+→ layer 1+ norm=0（残差被 o_out 的巨大值淹没后 norm 归零路径）
+```
+- **ln1_w 实测 = 1.49-2.43（mean 1.89）——非零**！官方 rotate_model 的
+  fold+清零**未在此 repo 执行**（或仅部分执行）——之前假设"ln 已 fold"
+  的推理作废
+- q/k/v 的 2000× 尺度错位 = **packed scale 链或 norm×W 的相互作用**待查
+  （W dequant ~20/权重 vs 官方 ~0.1）
+
+### 下一会话
+1. **q/k/v 投影的 dequant 尺度复核**：converter 的 row scale（amax/127）
+   vs 官方 packed 的 scale 语义（row_scale × LUT）
+2. **ln 权重语义**：实测 1.9 → runtime norm 必须乘（已接 ✓）——但官方
+   rotate 版本语义（fold 后清零）下 packed 权重的对应关系需重新对拍
+3. 9 探针曲线已可一轮一定位——诊断基建完全就绪
