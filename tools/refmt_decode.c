@@ -2127,6 +2127,13 @@ int main(int argc, char **argv) {
         }
 
         // ---- kept experts (P5a): decode + RHT bake + payload files ----
+        // TOUKA_SKIP_EXPERTS=1: skip dense payload conversion (10.7 GB, ~13 min
+        // on a 2-vCPU VM) — MoE runs without experts; used to validate the
+        // attention stack first on short-lived VMs.
+        const int skip_experts = (getenv("TOUKA_SKIP_EXPERTS") != nullptr);
+        if (skip_experts) {
+            fprintf(stderr, "refmt: TOUKA_SKIP_EXPERTS set — dense expert payloads skipped (MoE disabled)\n");
+        }
         {
             char sj_src[512];
             snprintf(sj_src, sizeof(sj_src), "%s/split.json", repo);
