@@ -9,7 +9,7 @@ KEY = "KEY"  # matches the running serve (--api-key KEY)
 # decode TPS at 650K ctx setting (empty context — pure decode speed)
 t0 = time.time()
 r = sh("curl -s -m 300 http://127.0.0.1:8000/v1/chat/completions "
-       "-H 'Content-Type: application/json' -H 'Authorization: Bearer KEY' "
+       "-H 'Content-Type: application/json' -H 'Authorization: Bearer SlVHivTXCpIehFIC_8fpmixHPdwtNGoO' "
        "-d '{\"model\":\"neutrino-2\",\"messages\":[{\"role\":\"user\","
        "\"content\":\"Count from 1 to 100 slowly, one number per line.\"}],"
        "\"max_tokens\":256,\"temperature\":0,\"reasoning_effort\":\"none\"}'", t=350)
