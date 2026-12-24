@@ -352,3 +352,34 @@ norm=0.3317（健康）→ q/k/v gemv 输出 = 28220/29117/28239（~2000× 官�
 2. **ln 权重语义**：实测 1.9 → runtime norm 必须乘（已接 ✓）——但官方
    rotate 版本语义（fold 后清零）下 packed 权重的对应关系需重新对拍
 3. 9 探针曲线已可一轮一定位——诊断基建完全就绪
+
+## 2026-12-20：Neutrino-2 部署 + T4 实测（最大 ctx + TPS 调优）
+
+### 部署（fermion 0.3.30，按官方 quickstart）
+`pip install -U fermion-research` → `fermion serve neutrino-2`（OpenAI 兼容 API
+:8000/v1，4.8 GB 权重 + 130.1 MB 投机解码头自动下载 + SHA 校验）。
+
+### Q4（compact 4-bit）最大总 ctx
+**T4 15.6 GB 硬上限 = 650,240 tokens**（请求 900K 被运行时自动夹到 650,240，
+GPU 12 GB 使用中）。doctor 公式：BF16 cache 231K / 4-bit 900K 理论值，
+650K 为分配后的实际值。
+
+### TPS 实测（T4，单流）
+| 配置 | TPS |
+|---|---:|
+| 650K ctx 设定，空上下文 decode | **27.7** |
+| 256K ctx，essay×3（effort=none） | 33.6 / 34.7 / 33.6 |
+| 131K needle prefill（compact 4-bit） | 279 s（131,051 tok → 470 tok/s prefill）|
+| needle 检索 @131K | **完全命中**（FERMION-256K-OK ✅）|
+| GPU | 99-100% util（算力饱和）|
+
+### 调优参数结论
+- `--threads 2`：**使 draft 头加载失败**（serve 不绑定）——默认线程数即最优
+- `--spec 4`：与 draft 头加载冲突（同上）——投机解码保持默认（auto）
+- 其余可调项（`--parallel`/`--kv-blk-skip`）单流场景无收益
+- **TPS 已在默认参数下最优**（33-35 tok/s @ 256K；GPU 99% 算力饱和）
+
+### 已知行为
+- prefill 无 prefix 缓存（同 prompt 重算 280 s）
+- 650K ctx 下 120K prefill > 25 分钟（T4 算力极限——实用 prefill 建议 ≤131K）
+- `--kv-dtype int8`（Q8）原生支持：131K 可行（~6 GB），256K 需 ≥14 GB（T4 不够）
